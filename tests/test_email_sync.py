@@ -466,7 +466,11 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         }
         with (
             patch.object(emails, "SessionLocal", side_effect=create_worker_database),
-            patch.object(emails, "list_message_ids", return_value=(["message-1"], "access-token")),
+            patch.object(
+                emails,
+                "list_message_ids",
+                return_value=(["message-1"], "access-token"),
+            ) as list_messages,
             patch.object(
                 emails,
                 "fetch_new_message_ids_from_history",
@@ -490,7 +494,52 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         self.assertEqual(user.last_history_id, "456")
         self.assertEqual(len(worker_databases), 3)
         self.assertTrue(all(database.closed for database in worker_databases))
+        list_messages.assert_called_once()
+        self.assertEqual(
+            list_messages.call_args.kwargs["query"],
+            "in:inbox newer_than:3d",
+        )
         tag_emails.assert_called_once_with("user-1")
+
+    def test_worker_fetches_all_inbox_messages_for_demo_account(self):
+        user = _sync_user(status="pending")
+        user.email = "demo@example.com"
+        user.initial_sync_eligible = True
+        worker_databases = []
+
+        def create_worker_database():
+            database = FakeDatabase(user)
+            worker_databases.append(database)
+            return database
+
+        with (
+            patch.dict(
+                os.environ,
+                {"DEMO_USER_EMAIL": "DEMO@example.com"},
+            ),
+            patch.object(
+                emails,
+                "SessionLocal",
+                side_effect=create_worker_database,
+            ),
+            patch.object(emails, "_ensure_gmail_watch"),
+            patch.object(
+                emails,
+                "list_message_ids",
+                return_value=([], "access-token"),
+            ) as list_messages,
+            patch.object(
+                emails,
+                "fetch_new_message_ids_from_history",
+                return_value=([], "456", "access-token"),
+            ),
+            patch.object(emails, "_store_initial_emails", return_value=0),
+            patch.object(emails, "_enqueue_recent_email_tagging"),
+        ):
+            emails.run_initial_gmail_sync(user.id)
+
+        self.assertEqual(list_messages.call_args.kwargs["query"], "in:inbox")
+        self.assertEqual(user.initial_sync_status, "completed")
 
     def test_worker_failure_is_recorded_and_propagated(self):
         user = _sync_user(status="pending")

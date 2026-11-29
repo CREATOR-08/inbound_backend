@@ -845,6 +845,11 @@ def run_initial_gmail_sync(user_id: str) -> None:
             if user.initial_sync_status != "running":
                 return
 
+            demo_email = os.getenv("DEMO_USER_EMAIL")
+            is_demo_account = (
+                bool(demo_email)
+                and user.email.strip().casefold() == demo_email.strip().casefold()
+            )
             active_token = user.access_token
             refresh_token = user.refresh_token
             token_expiry = user.token_expiry
@@ -913,7 +918,11 @@ def run_initial_gmail_sync(user_id: str) -> None:
 
         listed_ids, active_token = list_message_ids(
             access_token=active_token,
-            query="in:inbox newer_than:3d",
+            query=(
+                "in:inbox"
+                if is_demo_account
+                else "in:inbox newer_than:3d"
+            ),
             refresh_token=refresh_token,
             token_expiry=token_state["expiry"],
             on_token_refresh=persist_refreshed_token,

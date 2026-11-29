@@ -6,6 +6,7 @@ from time import perf_counter
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
+from app.api.routes.google_auth import demo_router
 from app.db.database import (
     reset_database_request_context,
     set_database_request_context,
@@ -98,6 +99,7 @@ app.add_middleware(
 
 # Register routes
 app.include_router(api_router)
+app.include_router(demo_router, prefix="/api")
 
 @app.get("/health")
 def health_check():

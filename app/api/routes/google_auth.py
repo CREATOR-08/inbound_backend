@@ -22,7 +22,36 @@ from app.services.gmail import (
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+demo_router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
+
+
+@demo_router.post("/demo")
+def login_demo_user(db: Session = Depends(get_db)) -> dict[str, str]:
+    if os.getenv("ENABLE_DEMO_MODE") != "true":
+        raise HTTPException(status_code=403, detail="Demo mode is disabled.")
+
+    demo_email = os.getenv("DEMO_USER_EMAIL")
+    if not demo_email or not demo_email.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Demo account is not configured.",
+        )
+
+    user = (
+        db.query(UserAccount)
+        .filter(func.lower(UserAccount.email) == demo_email.strip().lower())
+        .first()
+    )
+    if user is None:
+        raise HTTPException(status_code=404, detail="Demo account not found.")
+    if not user.access_token:
+        raise HTTPException(
+            status_code=503,
+            detail="Demo account authentication is unavailable.",
+        )
+
+    return {"access_token": user.access_token, "token_type": "bearer"}
 
 
 def _log_database_failure(stage: str, error: SQLAlchemyError) -> None:
