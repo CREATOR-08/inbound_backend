@@ -2,7 +2,7 @@ import logging
 import os
 import uuid
 from time import perf_counter
-
+import sentry_sdk
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
@@ -11,7 +11,21 @@ from app.db.database import (
     reset_database_request_context,
     set_database_request_context,
 )
-
+sentry_sdk.init(
+    dsn="https://52ebbe3efdbf859c87cd38c96d8957c9@o4512522261364736.ingest.de.sentry.io/4512522307567696",
+    # To customize collected data (user info, request bodies, AI inputs/outputs),
+    # see https://docs.sentry.io/platforms/python/data-management/data-collected/
+    # data_collection={"user_info": False},
+    # Set traces_sample_rate to 1.0 to capture 100%
+    # of transactions for tracing.
+    traces_sample_rate=1.0,
+    # Set profile_session_sample_rate to 1.0 to profile 100%
+    # of profile sessions.
+    profile_session_sample_rate=1.0,
+    # Set profile_lifecycle to "trace" to automatically
+    # run the profiler on when there is an active transaction
+    profile_lifecycle="trace",
+)
 application_logger = logging.getLogger("app")
 application_logger.setLevel(logging.INFO)
 if not application_logger.handlers:
@@ -104,3 +118,8 @@ app.include_router(demo_router, prefix="/api")
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/sentry-debug")
+async def trigger_error():
+    division_by_zero = 1 / 0
