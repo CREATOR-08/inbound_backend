@@ -5,6 +5,7 @@ from time import perf_counter
 import sentry_sdk
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sentry_sdk.integrations.logging import LoggingIntegration
 from app.api.router import api_router
 from app.api.routes.google_auth import demo_router
 from app.db.database import (
@@ -13,10 +14,7 @@ from app.db.database import (
 )
 
 
-# Send logs directly to Sentry
-sentry_sdk.logger.info('This is an info log message')
-sentry_sdk.logger.warning('This is a warning message')
-sentry_sdk.logger.error('This is an error message')
+
 sentry_sdk.init(
     dsn="https://52ebbe3efdbf859c87cd38c96d8957c9@o4512522261364736.ingest.de.sentry.io/4512522307567696",
     # To customize collected data (user info, request bodies, AI inputs/outputs),
@@ -32,6 +30,8 @@ sentry_sdk.init(
     # run the profiler on when there is an active transaction
     profile_lifecycle="trace",
 )
+logger = logging.getLogger(__name__)
+logger.info("Sentry initialized for inbound-backend")
 application_logger = logging.getLogger("app")
 application_logger.setLevel(logging.INFO)
 if not application_logger.handlers:
