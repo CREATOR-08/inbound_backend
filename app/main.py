@@ -11,6 +11,12 @@ from app.db.database import (
     reset_database_request_context,
     set_database_request_context,
 )
+
+
+# Send logs directly to Sentry
+sentry_sdk.logger.info('This is an info log message')
+sentry_sdk.logger.warning('This is a warning message')
+sentry_sdk.logger.error('This is an error message')
 sentry_sdk.init(
     dsn="https://52ebbe3efdbf859c87cd38c96d8957c9@o4512522261364736.ingest.de.sentry.io/4512522307567696",
     # To customize collected data (user info, request bodies, AI inputs/outputs),
