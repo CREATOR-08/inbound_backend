@@ -9,7 +9,10 @@ class TriageOutput(BaseModel):
         description="The primary intent classification of the email."
     )
     priority: Literal["HIGH", "MEDIUM", "LOW"] = Field(
-        description="Urgency priority of the incoming email."
+        description=(
+            "Importance of the email based on its content and consequences, "
+            "independent of the sender address or apparent authenticity."
+        )
     )
 
 class CalendarEventDraft(BaseModel):
