@@ -205,7 +205,18 @@ elif DATABASE_URL.startswith("postgresql://"):
         "postgresql://", "postgresql+psycopg://", 1
     )
 
-engine = create_engine(DATABASE_URL, poolclass=InstrumentedQueuePool)
+engine = create_engine(
+    DATABASE_URL,
+    poolclass=InstrumentedQueuePool,
+    pool_pre_ping=True,
+    pool_recycle=300,
+    connect_args={
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    },
+)
 instrument_engine(engine)
 
 SessionLocal = sessionmaker(

@@ -13,6 +13,7 @@ from fastapi import BackgroundTasks, HTTPException, Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.api.routes import emails
@@ -1248,6 +1249,32 @@ class GmailPubSubWebhookTests(unittest.TestCase):
             emails.gmail_pubsub_webhook(request)
 
         self.assertEqual(error.exception.status_code, 503)
+
+    def test_rolls_back_and_retries_when_account_lookup_has_operational_error(self):
+        request = _pubsub_request(
+            {"emailAddress": "user@example.com", "historyId": "12345"}
+        )
+        database = FakeDatabase(_sync_user(status="completed"))
+        operational_error = OperationalError(
+            "SELECT user_accounts",
+            {},
+            Exception("connection closed unexpectedly"),
+        )
+
+        with (
+            patch.object(emails, "SessionLocal", return_value=database),
+            patch.object(
+                FakeQuery,
+                "first",
+                side_effect=operational_error,
+            ),
+            patch.object(database, "rollback", wraps=database.rollback) as rollback,
+            self.assertRaises(HTTPException) as error,
+        ):
+            emails.gmail_pubsub_webhook(request)
+
+        self.assertEqual(error.exception.status_code, 503)
+        rollback.assert_called_once()
 
     def test_rejects_malformed_notification(self):
         request = PubSubPushRequest(message={"data": "not-base64"})

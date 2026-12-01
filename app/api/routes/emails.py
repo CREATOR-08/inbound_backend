@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from googleapiclient.errors import HttpError
 from sqlalchemy import and_, func, or_
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, joinedload, load_only
 
 from app.agent.graph import triage_graph
@@ -1846,13 +1847,25 @@ def gmail_pubsub_webhook(req: PubSubPushRequest):
             normalized_email,
         )
 
-        user = (
-            lookup_db.query(UserAccount)
-            .filter(
-                func.lower(func.trim(UserAccount.email)) == normalized_email
+        try:
+            user = (
+                lookup_db.query(UserAccount)
+                .filter(
+                    func.lower(func.trim(UserAccount.email)) == normalized_email
+                )
+                .first()
             )
-            .first()
-        )
+        except OperationalError as error:
+            lookup_db.rollback()
+            logger.exception(
+                "REALTIME_SYNC_FAILED stage=pubsub_account_lookup "
+                "exception_type=%s",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to look up Gmail account; retry the notification.",
+            ) from error
 
         if user is None:
             logger.warning(
