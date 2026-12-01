@@ -96,6 +96,7 @@ frontend_origins = [
     for origin in os.getenv(
         "FRONTEND_ORIGINS",
         "http://localhost:3000",
+        "https://www.inboundai.me",
     ).split(",")
     if origin.strip()
 ]
