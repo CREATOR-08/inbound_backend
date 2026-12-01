@@ -91,31 +91,24 @@ async def log_email_endpoint_timing(request, call_next):
 #     ).split(",")
 #     if origin.strip()
 # ]
+DEFAULT_FRONTEND_ORIGINS = (
+    "http://localhost:3000,"
+    "https://www.inboundai.me,"
+    "https://inboundai.me"
+)
+
 frontend_origins = [
     origin.strip().rstrip("/")
-    for origin in os.getenv(
-        "FRONTEND_ORIGINS",
-        "http://localhost:3000",
-        "https://www.inboundai.me",
-    ).split(",")
+    for origin in os.getenv("FRONTEND_ORIGINS", DEFAULT_FRONTEND_ORIGINS).split(",")
     if origin.strip()
 ]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=frontend_origins,
-    allow_credentials=False,
-    allow_methods=[
-        "GET",
-        "POST",
-        "PUT",
-        "PATCH",
-        "DELETE",
-        "OPTIONS",
-    ],
-    allow_headers=[
-        "Authorization",
-        "Content-Type",
-    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
 )
 
 # Register routes
