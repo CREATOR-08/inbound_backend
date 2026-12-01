@@ -83,17 +83,8 @@ async def log_email_endpoint_timing(request, call_next):
             request_id,
         )
 
-# frontend_origins = [
-#     origin.strip().rstrip("/")
-#     for origin in os.getenv(
-#         "FRONTEND_ORIGINS",
-#         "https://inbound-opal.vercel.app,http://localhost:3000",
-#     ).split(",")
-#     if origin.strip()
-# ]
 DEFAULT_FRONTEND_ORIGINS = (
     "http://localhost:3000,"
-    "https://www.inboundai.me,"
     "https://inboundai.me"
 )
 
