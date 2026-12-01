@@ -28,10 +28,14 @@ logger = logging.getLogger(__name__)
 
 @demo_router.post("/demo")
 def login_demo_user(db: Session = Depends(get_db)) -> dict[str, str]:
-    if os.getenv("ENABLE_DEMO_MODE") != "true":
+    demo_email = os.getenv("DEMO_USER_EMAIL")
+    demo_mode = os.getenv("ENABLE_DEMO_MODE")
+    if (
+        (demo_mode is not None and demo_mode.strip().lower() != "true")
+        or (demo_mode is None and not (demo_email and demo_email.strip()))
+    ):
         raise HTTPException(status_code=403, detail="Demo mode is disabled.")
 
-    demo_email = os.getenv("DEMO_USER_EMAIL")
     if not demo_email or not demo_email.strip():
         raise HTTPException(
             status_code=503,
@@ -51,7 +55,11 @@ def login_demo_user(db: Session = Depends(get_db)) -> dict[str, str]:
             detail="Demo account authentication is unavailable.",
         )
 
-    return {"access_token": user.access_token, "token_type": "bearer"}
+    return {
+        "access_token": user.access_token,
+        "token_type": "bearer",
+        "email": user.email,
+    }
 
 
 def _log_database_failure(stage: str, error: SQLAlchemyError) -> None:

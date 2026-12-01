@@ -384,11 +384,17 @@ GOOGLE_API_KEY=...
 GOOGLE_CLIENT_ID=...
 GOOGLE_CLIENT_SECRET=...
 GMAIL_PUBSUB_TOPIC=projects/your-project/topics/gmail-notifications
+DEMO_USER_EMAIL=demo@example.com
+# Optional: set to false to disable demo login.
+ENABLE_DEMO_MODE=true
 ```
 
 Use your actual local database and Redis settings. For local
 development, the frontend's API base URL should point to the local
-FastAPI server.
+FastAPI server. Demo login uses the account matching `DEMO_USER_EMAIL`
+in `user_accounts`; that account must already have a valid Google access
+token. Setting `DEMO_USER_EMAIL` enables demo login by default; an
+explicit `ENABLE_DEMO_MODE=false` disables it.
 
 ### Run the API
 

@@ -30,7 +30,10 @@ class FakeDatabase:
 
 class DemoAuthTests(unittest.TestCase):
     def setUp(self):
-        self.user = SimpleNamespace(access_token="demo-access-token")
+        self.user = SimpleNamespace(
+            access_token="demo-access-token",
+            email="demo@example.com",
+        )
         self.database = FakeDatabase(self.user)
 
         def get_test_db():
@@ -56,8 +59,22 @@ class DemoAuthTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(
             response.json(),
-            {"access_token": "demo-access-token", "token_type": "bearer"},
+            {
+                "access_token": "demo-access-token",
+                "token_type": "bearer",
+                "email": "demo@example.com",
+            },
         )
+
+    def test_demo_login_is_enabled_by_configured_email_when_flag_is_unset(self):
+        with patch.dict(
+            os.environ,
+            {"DEMO_USER_EMAIL": "demo@example.com"},
+        ):
+            os.environ.pop("ENABLE_DEMO_MODE", None)
+            response = self.client.post("/api/auth/demo")
+
+        self.assertEqual(response.status_code, 200, response.text)
 
     def test_demo_login_is_forbidden_when_disabled(self):
         with patch.dict(

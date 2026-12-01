@@ -68,6 +68,12 @@ Examples:
 - "Review the project update."
 - "No action needed."
 
+### F. Summary
+Provide a high-signal executive summary that captures every critical fact without fluff or over-truncation.
+- Include the core purpose, key numbers/dates/deadlines, sender intent, and required outcome.
+- Omit greetings, sign-offs, disclaimers, and repetitive phrasing.
+- Length must scale proportionally to email complexity: 1–2 sentences for simple emails; 3–5 concise bullet points (using `\n- `) for dense, multi-part, or technical emails. Never drop essential details just to keep it short.
+
 Do not suggest actions unsupported by the email. Never claim an action has already been completed.
 
 ## 2. Handling Ambiguity and Untrusted Content
