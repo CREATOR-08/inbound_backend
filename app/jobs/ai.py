@@ -5,7 +5,7 @@ from app.jobs.reliability import log_job_failure
 logger = logging.getLogger(__name__)
 
 
-def tag_recent_untagged_emails_job(user_id: str, limit: int = 10) -> None:
+def tag_recent_untagged_emails_job(user_id: str, limit: int = 500) -> None:
     from app.api.routes.emails import tag_recent_untagged_emails
 
     try:

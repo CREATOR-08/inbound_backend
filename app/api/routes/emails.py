@@ -510,7 +510,7 @@ def _store_initial_emails(
     return imported_count
 
 
-def tag_recent_untagged_emails(user_id: str, limit: int = 10) -> None:
+def tag_recent_untagged_emails(user_id: str, limit: int = 500) -> None:
     """Tag recent emails without keeping a session or lock during model inference."""
     logger.info("Starting background tagging for user_id=%s limit=%s", user_id, limit)
     attempted_ids: set[str] = set()
@@ -530,12 +530,25 @@ def tag_recent_untagged_emails(user_id: str, limit: int = 10) -> None:
                 EmailAgentStateModel.category.notin_(VALID_CATEGORIES),
                 EmailAgentStateModel.priority.notin_(VALID_PRIORITIES),
             )
+            needs_reclassification = or_(
+                and_(
+                    Email.priority == "LOW",
+                    Email.category.in_(("MEETING_REQUEST", "ACTION_REQUIRED")),
+                ),
+                and_(
+                    EmailAgentStateModel.priority == "LOW",
+                    EmailAgentStateModel.category.in_((
+                        "MEETING_REQUEST",
+                        "ACTION_REQUIRED",
+                    )),
+                ),
+            )
             email = (
                 db.query(Email)
                 .outerjoin(Email.state)
                 .filter(
                     Email.user_id == user_id,
-                    needs_tagging,
+                    or_(needs_tagging, needs_reclassification),
                     ~Email.id.in_(attempted_ids) if attempted_ids else True,
                 )
                 .order_by(Email.created_at.desc())

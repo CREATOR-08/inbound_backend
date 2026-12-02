@@ -38,11 +38,14 @@ def _get_email_action_state(
     return email, state
 
 def _build_action_state(email: Email) -> EmailAgentState:
+    body = (email.body or "").strip()
+    if not body:
+        body = (email.preview or "").strip()
     return {
         "email_id": email.id,
         "sender": email.sender or "",
         "subject": email.subject or "",
-        "body": email.body or email.preview or "",
+        "body": body,
         "category": None,
         "priority": None,
         "reply_outline": None,
