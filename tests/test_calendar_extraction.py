@@ -15,6 +15,7 @@ def extract(date_phrase, time_phrase="7 PM", **fields):
     return resolve_calendar_event_draft(
         {
             "title": "Planning",
+            "date": fields.get("resolved_date", ""),
             "date_expression": date_phrase,
             "start_time": time_phrase,
             "end_time": fields.get("end_time", ""),
@@ -59,6 +60,50 @@ class CalendarExtractionTests(unittest.TestCase):
             extract("this Friday")["start_time"],
             "2026-11-06T19:00:00+05:30",
         )
+        self.assertEqual(
+            extract(
+                "this Monday",
+                received_at="2026-11-06T09:00:00Z",
+            )["start_time"],
+            "2026-11-09T19:00:00+05:30",
+        )
+
+    def test_plain_weekday_keeps_date_when_time_is_missing(self):
+        result = resolve_calendar_event_draft(
+            {
+                "title": "Architecture review",
+                "date": "2026-12-03",
+                "date_expression": "Thursday",
+                "start_time": "",
+                "end_time": "",
+                "duration": "",
+                "confidence": 0.9,
+            },
+            source_text="Let's meet Thursday for the architecture review.",
+            received_at="2026-12-02T03:30:00Z",
+        )
+
+        self.assertEqual(result["date"], "2026-12-03")
+        self.assertEqual(result["start_time"], "")
+        self.assertEqual(result["end_time"], "")
+        self.assertEqual(result["extraction_status"], "missing")
+        self.assertIn("10:00-10:30", result["ambiguity"])
+
+    def test_model_date_must_match_relative_date_expression(self):
+        result = resolve_calendar_event_draft(
+            {
+                "date": "2026-12-04",
+                "date_expression": "Thursday",
+                "start_time": "",
+                "end_time": "",
+                "confidence": 0.9,
+            },
+            source_text="Let's meet Thursday.",
+            received_at="2026-12-02T03:30:00Z",
+        )
+
+        self.assertEqual(result["date"], "2026-12-03")
+        self.assertEqual(result["extraction_status"], "invalid")
 
     def test_relative_date_rolls_over_year_boundary(self):
         result = extract(

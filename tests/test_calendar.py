@@ -13,11 +13,65 @@ from app.api.schemas.schemas import CalendarApprovalRequest, EmailActionRequest
 from app.services.calendar import (
     create_google_calendar_event,
     normalize_calendar_event_times,
+    save_calendar_draft,
 )
-from app.api.routes.calendar import _schedule_proposal_times
+from app.api.routes.calendar import (
+    _schedule_proposal_times,
+    _schedule_reference_timestamp,
+)
 
 
 class CalendarTimestampTests(unittest.TestCase):
+    def test_schedule_reference_timestamp_prefers_request_and_falls_back_to_utc(self):
+        stored = datetime(2026, 10, 28, 15, 0, tzinfo=timezone.utc)
+        requested = datetime(2026, 10, 29, 15, 0, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            _schedule_reference_timestamp(requested, stored),
+            "2026-10-29T15:00:00+00:00",
+        )
+        self.assertEqual(
+            _schedule_reference_timestamp(None, stored),
+            "2026-10-28T15:00:00+00:00",
+        )
+
+        before = datetime.now(timezone.utc)
+        fallback = datetime.fromisoformat(_schedule_reference_timestamp(None, None))
+        after = datetime.now(timezone.utc)
+        self.assertEqual(fallback.utcoffset(), timezone.utc.utcoffset(fallback))
+        self.assertLessEqual(before, fallback)
+        self.assertLessEqual(fallback, after)
+
+    def test_calendar_draft_response_keeps_resolved_date_without_clock_times(self):
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.side_effect = [
+            SimpleNamespace(id="email-1"),
+            None,
+        ]
+        db.refresh.side_effect = lambda draft: setattr(draft, "id", "draft-1")
+        event = {
+            "title": "Architecture review",
+            "date": "2026-12-03",
+            "start_time": "",
+            "end_time": "",
+            "attendees": [],
+            "confidence": 0.0,
+            "extraction_status": "missing",
+            "ambiguity": "No clock time was stated.",
+        }
+
+        with patch("app.services.calendar.SessionLocal", return_value=db):
+            response = save_calendar_draft(
+                "email-1",
+                "user-1",
+                "Architecture review",
+                event,
+            )
+
+        self.assertEqual(response["calendar_event"]["date"], "2026-12-03")
+        self.assertEqual(response["calendar_event"]["start_time"], "")
+        self.assertEqual(response["calendar_event"]["end_time"], "")
+
     def test_schedule_rejects_preview_only_when_full_body_is_empty(self):
         user = SimpleNamespace(id="user-1")
         email = SimpleNamespace(
@@ -53,7 +107,7 @@ class CalendarTimestampTests(unittest.TestCase):
         self.assertIn("no readable body", error.exception.detail)
         scheduler.assert_not_called()
 
-    def test_schedule_saves_draft_without_calling_google_calendar(self):
+    def test_schedule_uses_received_at_without_creating_google_event(self):
         user = SimpleNamespace(id="user-1")
         email = SimpleNamespace(
             id="email-1",
@@ -62,9 +116,6 @@ class CalendarTimestampTests(unittest.TestCase):
             body_html="<p>The complete meeting message</p>",
             created_at=datetime(2026, 10, 28, 15, 0, tzinfo=timezone.utc),
         )
-        draft_db = MagicMock()
-        draft_db.query.return_value.join.return_value.filter.return_value.first.return_value = None
-        draft_db.refresh.side_effect = lambda draft: setattr(draft, "id", "draft-1")
         request_db = MagicMock()
         event = {
             "title": "Planning",
@@ -91,11 +142,24 @@ class CalendarTimestampTests(unittest.TestCase):
                 "scheduler_node",
                 return_value={"calendar_event": event},
             ) as scheduler,
-            patch.object(calendar_routes, "SessionLocal", return_value=draft_db),
+            patch.object(
+                calendar_routes,
+                "save_calendar_draft",
+                return_value={
+                    "confirmation_required": True,
+                    "calendar_event": {
+                        "draft_id": "draft-1",
+                        "status": "PENDING",
+                    },
+                },
+            ) as save_draft,
             patch("googleapiclient.discovery.build") as build_calendar_service,
         ):
             response = calendar_routes.generate_schedule(
-                EmailActionRequest(email_id="email-1"),
+                EmailActionRequest(
+                    email_id="email-1",
+                    received_at=datetime(2026, 10, 29, 15, 0, tzinfo=timezone.utc),
+                ),
                 authorization="Bearer token",
                 db=request_db,
             )
@@ -108,12 +172,17 @@ class CalendarTimestampTests(unittest.TestCase):
         )
         self.assertEqual(
             scheduler.call_args.args[1],
-            "2026-10-28T15:00:00+00:00",
+            "2026-10-29T15:00:00+00:00",
         )
         build_calendar_service.assert_not_called()
         self.assertEqual(response["calendar_event"]["draft_id"], "draft-1")
         self.assertEqual(response["calendar_event"]["status"], "PENDING")
-        self.assertEqual(draft_db.add.call_args.args[0].email_id, "email-1")
+        save_draft.assert_called_once_with(
+            "email-1",
+            "user-1",
+            "Planning",
+            event,
+        )
 
     def test_confirmation_calls_calendar_api_and_translates_permission_errors(self):
         draft = SimpleNamespace(
@@ -197,6 +266,10 @@ class CalendarTimestampTests(unittest.TestCase):
         self.assertEqual(
             chain.invoke.call_args.args[0]["email_received_at"],
             "2026-10-28T20:30:00+05:30",
+        )
+        self.assertEqual(
+            chain.invoke.call_args.args[0]["reference_date"],
+            "Wednesday, 2026-10-28, Timezone: Asia/Kolkata",
         )
         self.assertEqual(
             chain.invoke.call_args.args[0]["body"],

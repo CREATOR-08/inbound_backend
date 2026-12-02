@@ -10,6 +10,7 @@ class CalendarEventResponse(BaseModel):
   end_time: str
   status: str
   attendees: List[str]
+  date: Optional[str] = None
 
 
 class EmailCardResponse(BaseModel):
@@ -34,6 +35,7 @@ class CalendarApprovalRequest(BaseModel):
 class EmailActionRequest(BaseModel):
   email_id: str
   is_read: Optional[bool] = None
+  received_at: Optional[datetime] = None
 
 
 class EmailReadUpdateRequest(BaseModel):

@@ -117,6 +117,7 @@ def save_calendar_draft(
         "calendar_event": {
             "draft_id": str(draft.id),
             "title": draft.title,
+            "date": event.get("date"),
             "start_time": draft.start_time,
             "end_time": draft.end_time,
             "attendees": draft.attendees or [],

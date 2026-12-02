@@ -17,9 +17,19 @@ class TriageOutput(BaseModel):
 
 class CalendarEventDraft(BaseModel):
     title: str = Field(description="Summary title of the meeting.")
+    date: str = Field(
+        default="",
+        description=(
+            "The meeting date resolved to YYYY-MM-DD using the reference date. "
+            "Leave empty if the email does not specify a resolvable date."
+        ),
+    )
     date_expression: str = Field(
         default="",
-        description="The exact date phrase from the email, without a time, or empty if missing.",
+        description=(
+            "The date phrase from the email used to resolve date, "
+            "without a time, or empty if missing."
+        ),
     )
     start_time: str = Field(
         default="",

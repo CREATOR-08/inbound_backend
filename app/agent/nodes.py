@@ -11,6 +11,7 @@ from app.agent.state import (
 )
 from app.services.gmail import clean_text_for_llm
 from app.services.calendar_extraction import (
+    calendar_reference_date,
     email_received_at_in_ist,
     resolve_calendar_event_draft,
 )
@@ -138,20 +139,24 @@ def scheduler_node(
         raise ValueError("The email has no readable body to extract a meeting from.")
 
     received_at_ist = email_received_at_in_ist(email_received_at)
+    reference_date = calendar_reference_date(email_received_at)
     prompt = ChatPromptTemplate.from_messages([
         (
             "system",
             "Extract only meeting details explicitly supported by the email. "
-            "Return the exact date phrase, start-time phrase, optional end-time "
-            "phrase, optional duration phrase, and optional explicit timezone "
-            "phrase as written; do not calculate dates or convert timezones. "
-            "Do not infer AM/PM, a duration, an end time, a date, or a year. "
-            "Leave a field empty if it is missing or unclear. The received-at "
-            "timestamp below is already converted to Asia/Kolkata and is the "
-            "only reference date for interpreting relative-date wording later.",
+            "Return date as YYYY-MM-DD, resolved relative to the supplied "
+            "reference date. Put the source phrase in date_expression and "
+            "source clock-time phrases in start_time and end_time. Resolve "
+            "today and tomorrow from the reference date. For a weekday without "
+            "a qualifier or with 'this', choose its nearest occurrence today "
+            "or later; for 'next <weekday>', choose the next occurrence strictly "
+            "after the reference date. Do not infer a clock time, AM/PM, "
+            "duration, or timezone that is not supported by the email. Leave "
+            "missing or unclear fields empty.",
         ),
         (
             "human",
+            "Reference Date: {reference_date}\n"
             "Email received at (Asia/Kolkata): {email_received_at}\n"
             "Sender: {sender}\nSubject: {subject}\nBody:\n{body}",
         ),
@@ -165,6 +170,7 @@ def scheduler_node(
         "subject": state["subject"],
         "body": email_body,
         "email_received_at": received_at_ist or "unavailable",
+        "reference_date": reference_date,
     })
 
     return {

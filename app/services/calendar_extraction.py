@@ -65,8 +65,16 @@ def email_received_at_in_ist(received_at: str | None) -> str | None:
     return anchor.isoformat() if anchor is not None else None
 
 
+def calendar_reference_date(received_at: str | None) -> str:
+    anchor = _anchor_in_ist(received_at)
+    if anchor is None:
+        return "unavailable"
+    return f"{anchor.strftime('%A')}, {anchor.date().isoformat()}, Timezone: Asia/Kolkata"
+
+
 def _resolve_date(expression: str, anchor: datetime | None) -> date:
     phrase = expression.strip(" \t\r\n.,;:!?").casefold()
+    phrase = re.sub(r"['’]s$", "", phrase)
     relative_days = {
         "today": 0,
         "tomorrow": 1,
@@ -94,7 +102,8 @@ def _resolve_date(expression: str, anchor: datetime | None) -> date:
         )
 
     weekday_match = re.fullmatch(
-        r"(next|this)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)",
+        r"(?:(next|this)\s+)?"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)",
         phrase,
     )
     if weekday_match:
@@ -106,6 +115,8 @@ def _resolve_date(expression: str, anchor: datetime | None) -> date:
         period, weekday = weekday_match.groups()
         days = WEEKDAYS[weekday] - anchor.weekday()
         if period == "next" and days <= 0:
+            days += 7
+        elif period != "next" and days < 0:
             days += 7
         return anchor.date() + timedelta(days=days)
 
@@ -338,6 +349,7 @@ def resolve_calendar_event_draft(
     title = str(event.get("title") or "Meeting").strip() or "Meeting"
     result = {
         "title": title,
+        "date": None,
         "start_time": "",
         "end_time": "",
         "attendees": event.get("attendees") or [],
@@ -365,14 +377,31 @@ def resolve_calendar_event_draft(
 
     try:
         event_date = _resolve_date(date_expression, _anchor_in_ist(received_at))
+        resolved_date = event_date.isoformat()
+        result["date"] = resolved_date
+        model_date = str(event.get("date") or "").strip()
+        if model_date:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", model_date):
+                raise CalendarPhraseError(
+                    "invalid",
+                    "The extracted date was not in YYYY-MM-DD format.",
+                )
+            try:
+                parsed_model_date = date.fromisoformat(model_date)
+            except ValueError as error:
+                raise CalendarPhraseError(
+                    "invalid",
+                    "The extracted date was not in YYYY-MM-DD format.",
+                ) from error
+            if parsed_model_date != event_date:
+                raise CalendarPhraseError(
+                    "invalid",
+                    "The extracted date did not match the date phrase in the email.",
+                )
         if not start_expression:
             raise CalendarPhraseError(
                 "missing",
-                (
-                    "What time and duration should I use?"
-                    if not end_expression and not duration_expression
-                    else "What time should I schedule the meeting?"
-                ),
+                "No clock time was stated. Review or edit the suggested 10:00-10:30 IST time.",
             )
         try:
             start_clock = _parse_clock(start_expression, source_text)

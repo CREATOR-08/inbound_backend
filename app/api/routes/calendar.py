@@ -1,5 +1,6 @@
 
 import logging
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from google.auth.exceptions import GoogleAuthError
@@ -39,6 +40,18 @@ CALENDAR_PERMISSION_MESSAGE = (
 )
 
 
+def _schedule_reference_timestamp(
+    request_received_at: datetime | None,
+    email_received_at: datetime | None,
+) -> str:
+    received_at = (
+        request_received_at or email_received_at or datetime.now(timezone.utc)
+    )
+    if received_at.tzinfo is None or received_at.utcoffset() is None:
+        received_at = received_at.replace(tzinfo=timezone.utc)
+    return received_at.astimezone(timezone.utc).isoformat()
+
+
 @action_router.post("/schedule")
 def generate_schedule(
     req: EmailActionRequest,
@@ -70,8 +83,9 @@ def generate_schedule(
 
     email_id = email.id
     email_subject = email.subject
-    email_received_at = (
-        email.created_at.isoformat() if email.created_at else None
+    email_received_at = _schedule_reference_timestamp(
+        req.received_at,
+        email.created_at,
     )
 
     # Avoid keeping the request's DB session open while the AI runs.
