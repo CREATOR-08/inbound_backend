@@ -244,7 +244,7 @@ class CalendarTimestampTests(unittest.TestCase):
 
         with (
             patch("app.agent.nodes.ChatPromptTemplate.from_messages", return_value=prompt),
-            patch("app.agent.nodes.llm"),
+            patch("app.agent.nodes.get_model"),
         ):
             result = scheduler_node(
                 {

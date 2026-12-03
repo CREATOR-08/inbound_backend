@@ -318,21 +318,14 @@ populate local data.
 - Fetching new Gmail data, unread filtering, and deleting email are
   unsupported. Calendar proposals remain pending until confirmed through the
   existing calendar confirmation route.
-- Gemini model names are configurable but have not been availability-checked
-  through external API calls. Set `GEMINI_FAST_MODEL` and optionally
-  `GEMINI_REASONING_MODEL` to model identifiers enabled for the deployment.
+- Groq model names can be configured with `GROQ_FAST_MODEL` and
+  `GROQ_REASONING_MODEL`; both default to `openai/gpt-oss-120b`.
 
 ## Backend configuration
 
-No dependency changes are required. The existing Google GenAI LangChain
-integration is used. Configure `GOOGLE_API_KEY` and `DATABASE_URL` as already
-required by the application. The assistant model registry defaults
-`GEMINI_FAST_MODEL` to the project's previously configured
-`gemini-3.5-flash-lite` and `GEMINI_REASONING_MODEL` to the assistant's
-previously configured `gemini-3.8-flash`; these identifiers are configurable,
-not asserted to be available or free in every account. Assistant model calls
-use one bounded retry and a 25-second request timeout.
-`GEMINI_REQUEST_TIMEOUT_SECONDS` can override the timeout. Gmail continues to
+Configure `GROQ_API_KEY` and `DATABASE_URL`. The assistant uses the existing
+LangChain Groq integration, one bounded retry, and a 25-second request timeout.
+`GROQ_REQUEST_TIMEOUT_SECONDS` can override the timeout. Gmail continues to
 use the existing `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` settings.
 
 ## Google token persistence

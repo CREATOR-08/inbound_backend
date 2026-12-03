@@ -34,7 +34,7 @@ flowchart TB
     AQ --> AW[AI RQ Worker]
     GW --> GMAIL[Gmail API]
     GW --> DB
-    AW --> GRAPH[LangGraph / Gemini]
+    AW --> GRAPH[LangGraph / Groq]
     AW --> DB
     API --> GRAPH
     API --> CAL[Google Calendar API]
@@ -75,7 +75,7 @@ flowchart TB
   Google Pub/Sub          Gmail push notification Google Cloud
                           delivery                
 
-  Gemini                  Model inference         Google AI
+  Groq                    Model inference         Groq
 
   LangSmith               Tracing / observability LangSmith
                           where configured        
@@ -177,7 +177,7 @@ the minimal triage graph:
 flowchart TD
     U[User requests a reply] --> C[Selected email and conversation context]
     C --> P[Reply drafting prompt]
-    P --> M[Gemini model]
+    P --> M[Groq openai/gpt-oss-120b]
     M --> STR[Stream generated draft]
     STR --> UI[Frontend compose experience]
     UI --> APPROVE[User reviews and edits]
@@ -297,7 +297,7 @@ the source schemas and API docs for exact request/response contracts.
   Push events         Google Cloud Pub/Sub
   Calendar            Google Calendar API
   AI orchestration    LangGraph
-  Models              Gemini
+  Models              Groq openai/gpt-oss-120b
   Observability       LangSmith
   Container           Docker
   API hosting         Render
@@ -317,7 +317,7 @@ Set secrets in the hosting provider's environment settings. Never commit
                                                     (`rediss://` for TLS Upstash
                                                     connections)
 
-  `GOOGLE_API_KEY`                                  Gemini API key
+  `GROQ_API_KEY`                                    Groq API key
 
   `GOOGLE_CLIENT_ID`                                Google OAuth client ID
 
@@ -330,12 +330,12 @@ Set secrets in the hosting provider's environment settings. Never commit
   `GMAIL_PUBSUB_TOPIC`                              Gmail Pub/Sub topic; code has a
                                                     default
 
-  `GEMINI_FAST_MODEL`                               Optional fast-task model override
+  `GROQ_FAST_MODEL`                                 Optional fast-task model override
 
-  `GEMINI_REASONING_MODEL`                          Optional reasoning-task model
+  `GROQ_REASONING_MODEL`                            Optional reasoning-task model
                                                     override
 
-  `GEMINI_REQUEST_TIMEOUT_SECONDS`                  Optional; defaults to `25`
+  `GROQ_REQUEST_TIMEOUT_SECONDS`                    Optional; defaults to `25`
 
   `INITIAL_GMAIL_FETCH_CONCURRENCY`                 Optional; defaults to `5`
 
@@ -343,9 +343,8 @@ Set secrets in the hosting provider's environment settings. Never commit
   -------------------------------------------------------------------------------------
 
 The Render API and Vercel workers must share the same production
-`DATABASE_URL`, `REDIS_URL`, and relevant Google credentials. Configure
-worker-specific variables in the `inbound-workers` Vercel project as
-well.
+`DATABASE_URL`, `REDIS_URL`, Google credentials, and `GROQ_API_KEY`. Configure
+worker-specific variables in the `inbound-workers` Vercel project as well.
 
 ## Local development
 
@@ -355,7 +354,7 @@ well.
 -   PostgreSQL database
 -   Redis instance
 -   Google OAuth credentials and enabled Gmail API
--   Gemini API key
+-   Groq API key
 -   Google Cloud Pub/Sub topic and subscription for realtime Gmail sync
 
 ### Create and activate a virtual environment (Windows CMD)
@@ -380,7 +379,7 @@ it.
 ``` env
 DATABASE_URL=postgresql://...
 REDIS_URL=redis://localhost:6379/0
-GOOGLE_API_KEY=...
+GROQ_API_KEY=...
 GOOGLE_CLIENT_ID=...
 GOOGLE_CLIENT_SECRET=...
 GMAIL_PUBSUB_TOPIC=projects/your-project/topics/gmail-notifications

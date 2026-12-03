@@ -1,9 +1,6 @@
 import logging
-import os
 import re
 from typing import Iterator, Optional
-from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
 from app.agent.state import (
     EmailAgentState,
@@ -11,6 +8,7 @@ from app.agent.state import (
     CalendarEventDraft,
     ReplyDraftOutput,
 )
+from app.agent.Assistant.config import get_model
 from app.services.gmail import clean_text_for_llm
 from app.services.calendar_extraction import (
     calendar_reference_date,
@@ -19,24 +17,7 @@ from app.services.calendar_extraction import (
 )
 from app.agent.prompt import SYSTEM_PROMPT
 from langsmith import traceable
-load_dotenv()
 logger = logging.getLogger(__name__)
-api_key = os.getenv("GOOGLE_API_KEY")
-if not api_key:
-    raise ValueError("GOOGLE_API_KEY not found in environment variables. Check your .env file.")
-# Initialize Gemini Model
-# Ensure GOOGLE_API_KEY is present in your environment / .env
-llm = ChatGoogleGenerativeAI(
-    # model="gemini-2.5-flash",
-    model="gemini-3.5-flash-lite",
-    google_api_key=api_key,
-    temperature=0.1,
-)
-llm2=ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-        google_api_key=api_key,
-        temperature=0.1,
-)
 
 
 VALID_TRIAGE_CATEGORIES = {
@@ -166,7 +147,7 @@ def triage_node(state: EmailAgentState) -> dict:
         ),
     ])
 
-    structured_llm = llm.with_structured_output(TriageOutput)
+    structured_llm = get_model("fast").with_structured_output(TriageOutput)
     chain = prompt | structured_llm
 
     try:
@@ -233,7 +214,7 @@ def stream_draft_reply(state: EmailAgentState) -> Iterator[str]:
         ),
         ("human", "Sender: {sender}\nSubject: {subject}\nEmail Body:\n{body}"),
     ])
-    chain = prompt | llm2
+    chain = prompt | get_model("reasoning")
 
     for chunk in chain.stream({
         "sender": state["sender"],
@@ -282,7 +263,7 @@ def scheduler_node(
         ),
     ])
 
-    structured_llm = llm.with_structured_output(CalendarEventDraft)
+    structured_llm = get_model("fast").with_structured_output(CalendarEventDraft)
     chain = prompt | structured_llm
 
     result: CalendarEventDraft = chain.invoke({

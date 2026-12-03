@@ -1,16 +1,16 @@
-from app.agent.Assistant.config import llm
+from app.agent.Assistant.config import get_model
 
 try:
-    print("Testing Gemini connection...")
+    print("Testing Groq connection...")
 
-    response = llm.invoke(
-        "Reply with exactly these two words: Gemini works"
+    response = get_model("fast").invoke(
+        "Reply with exactly these two words: Groq works"
     )
 
-    print("\nGemini response:")
+    print("\nGroq response:")
     print(response.content)
 
 except Exception as error:
-    print("\nGemini test failed:")
+    print("\nGroq test failed:")
     print(f"Error type: {type(error).__name__}")
     print(f"Error: {error}")

@@ -550,19 +550,33 @@ class AssistantGraphTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
-                    "GOOGLE_API_KEY": "test-key",
-                    "GEMINI_FAST_MODEL": "configured-fast",
-                    "GEMINI_REQUEST_TIMEOUT_SECONDS": "3",
+                    "GROQ_API_KEY": "test-key",
+                    "GROQ_FAST_MODEL": "configured-fast",
+                    "GROQ_REQUEST_TIMEOUT_SECONDS": "3",
                 },
             ),
-            patch("app.agent.Assistant.config.ChatGoogleGenerativeAI") as constructor,
+            patch("app.agent.Assistant.config.ChatGroq") as constructor,
         ):
             get_model("fast")
         constructor.assert_called_once()
         kwargs = constructor.call_args.kwargs
         self.assertEqual(kwargs["model"], "configured-fast")
-        self.assertEqual(kwargs["request_timeout"], 3.0)
-        self.assertEqual(kwargs["retries"], 1)
+        self.assertEqual(kwargs["api_key"], "test-key")
+        self.assertEqual(kwargs["timeout"], 3.0)
+        self.assertEqual(kwargs["max_retries"], 1)
+        get_model.cache_clear()
+
+    def test_model_registry_defaults_to_groq_gpt_oss(self):
+        get_model.cache_clear()
+        with (
+            patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}, clear=True),
+            patch("app.agent.Assistant.config.ChatGroq") as constructor,
+        ):
+            get_model("reasoning")
+        self.assertEqual(
+            constructor.call_args.kwargs["model"],
+            "openai/gpt-oss-120b",
+        )
         get_model.cache_clear()
 
 
