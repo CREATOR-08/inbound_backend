@@ -49,6 +49,50 @@ def run_initial_gmail_sync_job(user_id: str) -> None:
         raise
 
 
+def run_demo_lifetime_gmail_sync_job(user_id: str) -> None:
+    from app.api.routes.emails import sync_demo_lifetime_emails
+
+    try:
+        sync_demo_lifetime_emails(user_id)
+    except Exception as error:
+        retryable, retries_left = log_job_failure(
+            logger,
+            "demo_lifetime_gmail_sync",
+            error,
+            user_id=user_id,
+        )
+        db = SessionLocal()
+        try:
+            db.query(UserAccount).filter(
+                UserAccount.id == user_id,
+                func.lower(func.trim(UserAccount.email))
+                == "fakehimanshu1@gmail.com",
+                UserAccount.initial_sync_status == "in_progress",
+            ).update(
+                {
+                    UserAccount.initial_sync_status: (
+                        "in_progress" if retryable and retries_left > 0 else "failed"
+                    ),
+                    UserAccount.initial_sync_eligible: bool(
+                        retryable and retries_left > 0
+                    ),
+                    UserAccount.updated_at: func.now(),
+                },
+                synchronize_session=False,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Could not record demo Gmail sync failure for user_id=%s",
+                user_id,
+            )
+            raise
+        finally:
+            db.close()
+        raise
+
+
 def run_pubsub_gmail_sync_job(
     email_address: str,
     history_id: str,

@@ -19,6 +19,11 @@ def initial_sync_job_id(user_id: str) -> str:
     return f"gmail-initial-{digest}"
 
 
+def demo_lifetime_sync_job_id(user_id: str) -> str:
+    digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+    return f"gmail-demo-lifetime-{digest}"
+
+
 def incremental_sync_job_id(execution_id: str) -> str:
     return f"gmail-incremental-{execution_id}"
 

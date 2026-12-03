@@ -145,12 +145,100 @@ def _pubsub_request(payload: dict) -> PubSubPushRequest:
 
 
 class InitialEmailSyncEndpointTests(unittest.TestCase):
+    def test_exact_demo_account_uses_dedicated_lifetime_sync_task(self):
+        user = _sync_user(status="not_started")
+        user.email = " FakeHimanshu1@Gmail.com "
+        db = MagicMock()
+        db.query.return_value.filter.return_value.update.return_value = 1
+        response = Response()
+
+        with (
+            patch.object(
+                emails,
+                "_resolve_user_account",
+                return_value=(user, "access-token"),
+            ),
+            patch.object(emails, "enqueue_job") as enqueue,
+            patch.object(
+                emails,
+                "demo_lifetime_sync_job_id",
+                return_value="demo-lifetime-job",
+            ),
+        ):
+            result = emails.sync_initial_emails(
+                response=response,
+                authorization="Bearer token",
+                db=db,
+            )
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(result.status, "running")
+        self.assertEqual(result.account_status, "new")
+        enqueue.assert_called_once_with(
+            emails.gmail_queue,
+            emails.run_demo_lifetime_gmail_sync_job,
+            user.id,
+            job_id="demo-lifetime-job",
+        )
+        self.assertEqual(user.initial_sync_status, "in_progress")
+        self.assertFalse(emails._is_demo_lifetime_account("other@example.com"))
+
+    def test_demo_lifetime_sync_lists_unfiltered_messages_and_persists_cursor(self):
+        user = _sync_user(status="in_progress")
+        user.email = emails.DEMO_LIFETIME_EMAIL
+        databases = [MagicMock(), MagicMock(), MagicMock()]
+        for database in databases:
+            database.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = user
+        listed = ["message-1", "seeded-message", "message-1"]
+        databases[2].query.return_value.filter.return_value.with_for_update.return_value.first.return_value = user
+
+        with (
+            patch.object(emails, "SessionLocal", side_effect=databases),
+            patch.object(
+                emails,
+                "start_gmail_watch",
+                return_value={"historyId": "100", "expiration": "200"},
+            ),
+            patch.object(
+                emails,
+                "list_message_ids",
+                return_value=(listed, "active-token"),
+            ) as list_messages,
+            patch.object(
+                emails,
+                "fetch_new_message_ids_from_history",
+                return_value=(["message-2"], "103", "active-token"),
+            ),
+            patch.object(
+                emails,
+                "_fetch_initial_gmail_messages",
+                return_value=[{"id": "message-1"}, {"id": "seeded-message"}, {"id": "message-2"}],
+            ) as fetch_messages,
+            patch.object(emails, "_store_initial_emails", return_value=2) as store,
+            patch.object(emails, "_enqueue_recent_email_tagging"),
+        ):
+            emails.sync_demo_lifetime_emails(user.id)
+
+        self.assertEqual(list_messages.call_args.kwargs["query"], "")
+        self.assertEqual(
+            fetch_messages.call_args.args[0],
+            ["message-1", "seeded-message", "message-2"],
+        )
+        self.assertEqual(store.call_args.args[2], [
+            {"id": "message-1"},
+            {"id": "seeded-message"},
+            {"id": "message-2"},
+        ])
+        self.assertEqual(user.initial_sync_status, "completed")
+        self.assertEqual(user.last_history_id, "103")
+        self.assertFalse(user.initial_sync_eligible)
+
     def test_completed_demo_account_with_only_recent_mail_is_queued_for_backfill(self):
         user = _sync_user(
             status="completed",
             completed_at=datetime.now(timezone.utc) - timedelta(days=1),
         )
-        user.email = " FakeDemo@Example.com "
+        user.email = " FakeHimanshu1@Gmail.com "
         user.initial_sync_eligible = False
         recent_mail_query = MagicMock()
         recent_mail_query.filter.return_value.scalar.return_value = (
@@ -163,7 +251,7 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
 
         with patch.dict(
             os.environ,
-            {"DEMO_USER_EMAIL": "fakedemo@example.com"},
+            {"DEMO_USER_EMAIL": "ignored@example.com"},
         ):
             result = emails._prepare_demo_full_mailbox_backfill(db, user)
 
@@ -179,14 +267,14 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
             status="completed",
             completed_at=datetime.now(timezone.utc) - timedelta(days=10),
         )
-        user.email = "demo@example.com"
+        user.email = emails.DEMO_LIFETIME_EMAIL
         user.initial_sync_eligible = False
         db = MagicMock()
         db.query.return_value.filter.return_value.scalar.return_value = (
             datetime.now(timezone.utc) - timedelta(days=10)
         )
 
-        with patch.dict(os.environ, {"DEMO_USER_EMAIL": "DEMO@example.com"}):
+        with patch.dict(os.environ, {"DEMO_USER_EMAIL": "ignored@example.com"}):
             result = emails._prepare_demo_full_mailbox_backfill(db, user)
 
         self.assertFalse(result)
@@ -198,7 +286,7 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
             status="completed",
             completed_at=datetime.now(timezone.utc) - timedelta(days=1),
         )
-        user.email = "demo@example.com"
+        user.email = emails.DEMO_LIFETIME_EMAIL
         user.initial_sync_eligible = False
         recent_mail_query = MagicMock()
         recent_mail_query.filter.return_value.scalar.return_value = (
@@ -218,7 +306,6 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
 
         db.refresh.side_effect = refresh_user
         with (
-            patch.dict(os.environ, {"DEMO_USER_EMAIL": "DEMO@example.com"}),
             patch.object(
                 emails,
                 "_resolve_user_account",
@@ -234,6 +321,27 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         self.assertEqual(result.account_status, "new")
         self.assertEqual(result.sync_mode, "initial")
         self.assertEqual(result.stored_email_count, 3)
+
+    def test_demo_in_progress_status_is_exposed_as_running_for_polling(self):
+        user = _sync_user(status="in_progress")
+        user.email = emails.DEMO_LIFETIME_EMAIL
+        user.initial_sync_eligible = True
+        db = MagicMock()
+        db.query.return_value.filter.return_value.scalar.return_value = 3
+
+        with patch.object(
+            emails,
+            "_resolve_user_account",
+            return_value=(user, "token"),
+        ):
+            result = emails.get_initial_sync_status(
+                authorization="Bearer token",
+                db=db,
+            )
+
+        self.assertEqual(result.status, "running")
+        self.assertEqual(result.account_status, "new")
+        self.assertEqual(result.sync_mode, "initial")
 
     def test_initial_message_fetches_are_bounded_and_deduplicated(self):
         started_together = Barrier(3)
@@ -592,7 +700,7 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         )
         tag_emails.assert_called_once_with("user-1")
 
-    def test_worker_fetches_all_inbox_messages_for_demo_account(self):
+    def test_regular_initial_worker_keeps_three_day_filter(self):
         user = _sync_user(status="pending")
         user.email = "demo@example.com"
         user.initial_sync_eligible = True
@@ -604,10 +712,6 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
             return database
 
         with (
-            patch.dict(
-                os.environ,
-                {"DEMO_USER_EMAIL": "DEMO@example.com"},
-            ),
             patch.object(
                 emails,
                 "SessionLocal",
@@ -629,7 +733,10 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         ):
             emails.run_initial_gmail_sync(user.id)
 
-        self.assertEqual(list_messages.call_args.kwargs["query"], "in:inbox")
+        self.assertEqual(
+            list_messages.call_args.kwargs["query"],
+            "in:inbox newer_than:3d",
+        )
         self.assertEqual(user.initial_sync_status, "completed")
 
     def test_worker_failure_is_recorded_and_propagated(self):

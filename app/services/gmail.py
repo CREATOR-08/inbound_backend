@@ -434,6 +434,7 @@ def list_message_ids(
     refresh_token: Optional[str] = None,
     token_expiry: Optional[datetime] = None,
     on_token_refresh: Optional[TokenRefreshCallback] = None,
+    include_spam_trash: bool = False,
 ) -> Tuple[List[str], str]:
     """Lists every Gmail message matching a query, following all result pages."""
     service, active_token = get_gmail_service_from_token(
@@ -452,6 +453,7 @@ def list_message_ids(
                     q=query,
                     maxResults=500,
                     pageToken=page_token,
+                    includeSpamTrash=include_spam_trash,
                 )
                 .execute()
             )

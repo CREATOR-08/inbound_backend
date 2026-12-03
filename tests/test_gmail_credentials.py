@@ -20,6 +20,45 @@ class GmailCredentialTests(unittest.TestCase):
     def setUp(self):
         google_profile_verification_cache.clear()
 
+    def test_unfiltered_message_listing_follows_every_page(self):
+        service = MagicMock()
+        list_request = service.users.return_value.messages.return_value.list
+        list_request.return_value.execute.side_effect = [
+            {
+                "messages": [{"id": "message-1"}],
+                "nextPageToken": "next-page",
+            },
+            {
+                "messages": [{"id": "message-2"}, {"id": "message-1"}],
+            },
+        ]
+        with patch.object(
+            gmail,
+            "get_gmail_service_from_token",
+            return_value=(service, "access-token"),
+        ):
+            message_ids, active_token = gmail.list_message_ids(
+                "access-token",
+                query="",
+                include_spam_trash=True,
+            )
+
+        self.assertEqual(message_ids, ["message-1", "message-2"])
+        self.assertEqual(active_token, "access-token")
+        self.assertEqual(
+            [call.kwargs["pageToken"] for call in list_request.call_args_list],
+            [None, "next-page"],
+        )
+        self.assertTrue(
+            all(call.kwargs["q"] == "" for call in list_request.call_args_list)
+        )
+        self.assertTrue(
+            all(
+                call.kwargs["includeSpamTrash"] is True
+                for call in list_request.call_args_list
+            )
+        )
+
     def test_new_account_insert_is_conflict_safe_and_marks_initial_eligibility(self):
         created_user = SimpleNamespace(
             id="user@example.com",
