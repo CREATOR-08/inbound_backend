@@ -167,6 +167,29 @@ def get_calendar_service(access_token: str):
   return build("calendar", "v3", credentials=creds)
 
 
+def has_calendar_conflict(
+  access_token: str,
+  start_time: str,
+  end_time: str,
+) -> bool:
+  """Return whether a time window overlaps an event in the primary calendar."""
+  start_time, end_time = normalize_calendar_event_times(start_time, end_time)
+  service = get_calendar_service(access_token)
+  response = (
+      service.freebusy()
+      .query(
+          body={
+              "timeMin": start_time,
+              "timeMax": end_time,
+              "items": [{"id": "primary"}],
+          }
+      )
+      .execute()
+  )
+  busy = response.get("calendars", {}).get("primary", {}).get("busy", [])
+  return bool(busy)
+
+
 def create_google_calendar_event(
     access_token: str,
     title: str,

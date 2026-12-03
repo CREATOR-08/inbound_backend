@@ -54,6 +54,12 @@ class CalendarEventDraft(BaseModel):
         description="Confidence that these extracted phrases accurately reflect the email.",
     )
 
+class CalendarEventListDraft(BaseModel):
+    events: List[CalendarEventDraft] = Field(
+        default_factory=list,
+        description="All meeting or event items explicitly stated in the email.",
+    )
+
 class ReplyDraftOutput(BaseModel):
     reply_outline: List[str] = Field(description="Key bullet points to address in response.")
     suggested_reply: str = Field(description="Polite, complete email draft ready to send.")

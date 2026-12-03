@@ -2492,6 +2492,7 @@ def send_reply(
             sender=sender,
             subject=subject,
             body=req.body,
+            priority=req.priority,
             refresh_token=refresh_token,
             token_expiry=token_expiry,
             on_token_refresh=lambda refreshed_access, expiry, refreshed_refresh: (

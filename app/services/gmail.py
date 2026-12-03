@@ -646,6 +646,7 @@ def send_email_reply(
     sender: str,
     subject: str,
     body: str,
+    priority: Optional[str] = None,
     refresh_token: Optional[str] = None,
     token_expiry: Optional[datetime] = None,
     on_token_refresh: Optional[TokenRefreshCallback] = None,
@@ -685,8 +686,30 @@ def send_email_reply(
 
     message = EmailMessage()
     message["To"] = recipient
+    normalized_priority = str(priority or "").upper()
+    existing_priority_match = re.match(
+        r"^\[(URGENT|MED|LOW)\]\s*",
+        subject.strip(),
+        flags=re.IGNORECASE,
+    )
+    if not normalized_priority and existing_priority_match:
+        normalized_priority = existing_priority_match.group(1).upper()
+    if normalized_priority not in {"URGENT", "MED", "LOW"}:
+        normalized_priority = ""
+    clean_subject = re.sub(
+        r"^\[(URGENT|MED|LOW)\]\s*",
+        "",
+        subject.strip(),
+        flags=re.IGNORECASE,
+    )
+    if normalized_priority:
+        clean_subject = f"[{normalized_priority}] {clean_subject}"
+    if clean_subject.lower().startswith("re:"):
+        clean_subject = clean_subject[3:].strip()
     message["Subject"] = (
-        subject if subject.lower().startswith("re:") else f"Re: {subject}"
+        f"[{normalized_priority}] Re: {clean_subject}"
+        if normalized_priority
+        else (subject if subject.lower().startswith("re:") else f"Re: {subject}")
     )
     if message_id:
         message["In-Reply-To"] = message_id

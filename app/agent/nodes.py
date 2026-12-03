@@ -1,11 +1,13 @@
 import logging
 import re
+from datetime import datetime
 from typing import Iterator, Optional
 from langchain_core.prompts import ChatPromptTemplate
 from app.agent.state import (
     EmailAgentState,
     TriageOutput,
     CalendarEventDraft,
+    CalendarEventListDraft,
     ReplyDraftOutput,
 )
 from app.agent.Assistant.config import get_model
@@ -245,6 +247,8 @@ def scheduler_node(
         (
             "system",
             "Extract only meeting details explicitly supported by the email. "
+            "Return all meeting or event items in the events array. "
+            "When there is one event, still return it as a one-item events array. "
             "Return date as YYYY-MM-DD, resolved relative to the supplied "
             "reference date. Put the source phrase in date_expression and "
             "source clock-time phrases in start_time and end_time. Resolve "
@@ -263,10 +267,10 @@ def scheduler_node(
         ),
     ])
 
-    structured_llm = get_model("fast").with_structured_output(CalendarEventDraft)
+    structured_llm = get_model("fast").with_structured_output(CalendarEventListDraft)
     chain = prompt | structured_llm
 
-    result: CalendarEventDraft = chain.invoke({
+    result = chain.invoke({
         "sender": state["sender"],
         "subject": state["subject"],
         "body": email_body,
@@ -274,10 +278,62 @@ def scheduler_node(
         "reference_date": reference_date,
     })
 
-    return {
-        "calendar_event": resolve_calendar_event_draft(
-            result.model_dump(),
-            source_text=f"{state['subject']}\n{email_body}",
+    source_text = f"{state['subject']}\n{email_body}"
+    if isinstance(result, CalendarEventListDraft):
+        extracted_events = result.events
+    elif isinstance(result, CalendarEventDraft):
+        extracted_events = [result]
+    elif isinstance(result, dict) and isinstance(result.get("events"), list):
+        extracted_events = [
+            CalendarEventDraft.model_validate(item)
+            for item in result["events"]
+            if isinstance(item, dict)
+        ]
+    else:
+        extracted_events = []
+    resolved_events = [
+        resolve_calendar_event_draft(
+            event.model_dump(),
+            source_text=source_text,
             received_at=email_received_at,
+        )
+        for event in extracted_events
+    ]
+    resolved_events = [event for event in resolved_events if event.get("date")]
+    if len(resolved_events) >= 2:
+        return {
+            "calendar_events": [
+                {
+                    "date": event.get("date"),
+                    "time": (
+                        datetime.fromisoformat(event["start_time"]).strftime("%H:%M")
+                        if isinstance(event.get("start_time"), str)
+                        and event.get("start_time")
+                        else ""
+                    ),
+                    "topic": event.get("title") or "Meeting",
+                    "has_conflict": False,
+                }
+                for event in resolved_events
+            ]
+        }
+    return {
+        "calendar_event": (
+            resolve_calendar_event_draft(
+                extracted_events[0].model_dump(),
+                source_text=source_text,
+                received_at=email_received_at,
+            )
+            if extracted_events
+            else {
+                "title": "Meeting",
+                "date": None,
+                "start_time": "",
+                "end_time": "",
+                "attendees": [],
+                "confidence": 0.0,
+                "extraction_status": "missing",
+                "ambiguity": "What date should I schedule the meeting?",
+            }
         )
     }

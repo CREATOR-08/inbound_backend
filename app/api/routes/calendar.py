@@ -1,6 +1,6 @@
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from google.auth.exceptions import GoogleAuthError
@@ -13,7 +13,11 @@ from app.api.routes.common import (
     _build_action_state,
     _get_email_action_state,
 )
-from app.api.schemas.schemas import CalendarApprovalRequest, EmailActionRequest
+from app.api.schemas.schemas import (
+    CalendarApprovalRequest,
+    CalendarSingleEventRequest,
+    EmailActionRequest,
+)
 from app.db.database import SessionLocal, get_db
 from app.db.models import CalendarDraft, Email
 from app.services.calendar import (
@@ -22,11 +26,70 @@ from app.services.calendar import (
     create_google_calendar_event,
     normalize_calendar_event_times,
     save_calendar_draft,
+    has_calendar_conflict,
+    CALENDAR_TIMEZONE,
 )
 from app.services.gmail import clean_text_for_llm, html_to_text
 
 logger = logging.getLogger(__name__)
 action_router = APIRouter()
+
+
+@action_router.post("/calendar/event")
+def schedule_single_calendar_event(
+    req: CalendarSingleEventRequest,
+    authorization: str = Header(...),
+    db: Session = Depends(get_db),
+):
+    """Create one selected extracted event in Google Calendar."""
+    user, token = _resolve_user_account(
+        _get_bearer_token(authorization),
+        db,
+    )
+    db.close()
+    try:
+        date_value = req.date.strip()
+        time_value = req.time.strip()
+        if "T" in time_value:
+            start_time = time_value
+        else:
+            start_time = f"{date_value}T{time_value}:00+05:30"
+        start_time, end_time = normalize_calendar_event_times(
+            start_time,
+            (datetime.fromisoformat(start_time) + timedelta(minutes=60)).isoformat(),
+        )
+        created = create_google_calendar_event(
+            access_token=token,
+            title=req.topic.strip() or "Meeting",
+            start_time=start_time,
+            end_time=end_time,
+        )
+        return {
+            "status": "success",
+            "google_event_id": created.get("id"),
+        }
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if status in (401, 403):
+            raise HTTPException(
+                status_code=403,
+                detail=CALENDAR_PERMISSION_MESSAGE,
+            ) from exc
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to create the calendar event. Please try again.",
+        ) from exc
+    except (GoogleAuthError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="A valid date, time, and topic are required.",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unable to schedule extracted calendar event")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to create the calendar event. Please try again.",
+        ) from exc
 
 def _schedule_proposal_times(
     event: dict,
@@ -94,8 +157,46 @@ def generate_schedule(
     # Generate the proposal exactly once.
     try:
         result = scheduler_node(action_state, email_received_at)
-
+        calendar_events = result.get("calendar_events") if isinstance(result, dict) else None
         event = result.get("calendar_event") if isinstance(result, dict) else None
+
+        if isinstance(calendar_events, list) and len(calendar_events) >= 2:
+            items = []
+            for item in calendar_events:
+                if not isinstance(item, dict):
+                    continue
+                date = item.get("date")
+                time_value = item.get("time")
+                topic = item.get("topic") or "Meeting"
+                has_conflict = False
+                try:
+                    start = None
+                    if isinstance(time_value, str):
+                        if "T" in time_value:
+                            start = datetime.fromisoformat(time_value)
+                        elif date:
+                            start = datetime.fromisoformat(
+                                f"{date}T{time_value}:00"
+                            ).replace(tzinfo=CALENDAR_TIMEZONE)
+                    if start is not None:
+                        end = start + timedelta(minutes=60)
+                        has_conflict = has_calendar_conflict(
+                            token,
+                            start.isoformat(),
+                            end.isoformat(),
+                        )
+                except Exception:
+                    logger.warning("Could not check calendar conflict for extracted event")
+                items.append({
+                    "date": date,
+                    "time": time_value,
+                    "topic": topic,
+                    "has_conflict": has_conflict,
+                })
+            return {
+                "confirmation_required": True,
+                "calendar_events": items,
+            }
 
         if not isinstance(event, dict):
             raise HTTPException(

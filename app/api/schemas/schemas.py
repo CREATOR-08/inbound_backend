@@ -51,6 +51,13 @@ class EmailReadStatusResponse(BaseModel):
 class EmailSendRequest(BaseModel):
   email_id: str
   body: str
+  priority: Optional[Literal["URGENT", "MED", "LOW"]] = None
+
+
+class CalendarSingleEventRequest(BaseModel):
+  date: str
+  time: str
+  topic: str
 
 
 class GoogleTokenSyncRequest(BaseModel):
