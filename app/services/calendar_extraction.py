@@ -3,8 +3,6 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.services.calendar import CALENDAR_TIMEZONE
-
 WEEKDAYS = {
     "monday": 0,
     "tuesday": 1,
@@ -46,7 +44,12 @@ class CalendarPhraseError(ValueError):
         self.status = status
 
 
-def _anchor_in_ist(received_at: str | None) -> datetime | None:
+def _anchor_in_ist(
+    received_at: str | None,
+    *,
+    timezone_name: str = "Asia/Kolkata",
+    preserve_received_timezone: bool = False,
+) -> datetime | None:
     if not received_at:
         return None
     try:
@@ -57,7 +60,12 @@ def _anchor_in_ist(received_at: str | None) -> datetime | None:
         return None
     if parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(CALENDAR_TIMEZONE)
+    if preserve_received_timezone:
+        return parsed
+    try:
+        return parsed.astimezone(ZoneInfo(timezone_name))
+    except (ZoneInfoNotFoundError, ValueError):
+        return parsed.astimezone(timezone.utc)
 
 
 def email_received_at_in_ist(received_at: str | None) -> str | None:
@@ -65,16 +73,43 @@ def email_received_at_in_ist(received_at: str | None) -> str | None:
     return anchor.isoformat() if anchor is not None else None
 
 
-def calendar_reference_date(received_at: str | None) -> str:
-    anchor = _anchor_in_ist(received_at)
+def calendar_reference_date(
+    received_at: str | None,
+    *,
+    timezone_name: str = "Asia/Kolkata",
+    preserve_received_timezone: bool = False,
+) -> str:
+    anchor = _anchor_in_ist(
+        received_at,
+        timezone_name=timezone_name,
+        preserve_received_timezone=preserve_received_timezone,
+    )
     if anchor is None:
         return "unavailable"
-    return f"{anchor.strftime('%A')}, {anchor.date().isoformat()}, Timezone: Asia/Kolkata"
+    zone = getattr(anchor.tzinfo, "key", None)
+    if not zone:
+        offset = anchor.strftime("%z")
+        zone = (
+            f"UTC{offset[:3]}:{offset[3:]}"
+            if len(offset) == 5
+            else anchor.tzname() or offset
+        )
+    return f"{anchor.strftime('%A')}, {anchor.date().isoformat()}, Timezone: {zone}"
 
 
 def _resolve_date(expression: str, anchor: datetime | None) -> date:
     phrase = expression.strip(" \t\r\n.,;:!?").casefold()
     phrase = re.sub(r"['’]s$", "", phrase)
+    explicit_weekday: int | None = None
+    weekday_date_match = re.fullmatch(
+        r"(?:(this|next)\s+)?"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+        r"(?:,\s*|\s+)(.+)",
+        phrase,
+    )
+    if weekday_date_match:
+        _qualifier, weekday, phrase = weekday_date_match.groups()
+        explicit_weekday = WEEKDAYS[weekday]
     relative_days = {
         "today": 0,
         "tomorrow": 1,
@@ -122,7 +157,13 @@ def _resolve_date(expression: str, anchor: datetime | None) -> date:
 
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", phrase):
         try:
-            return date.fromisoformat(phrase)
+            resolved = date.fromisoformat(phrase)
+            if explicit_weekday is not None and resolved.weekday() != explicit_weekday:
+                raise CalendarPhraseError(
+                    "invalid",
+                    "The weekday does not match the extracted calendar date.",
+                )
+            return resolved
         except ValueError as error:
             raise CalendarPhraseError("invalid", "The email contains an invalid calendar date.") from error
 
@@ -130,7 +171,15 @@ def _resolve_date(expression: str, anchor: datetime | None) -> date:
     if explicit_year:
         for date_format in _DATE_FORMATS:
             try:
-                return datetime.strptime(phrase, date_format).date()
+                resolved = datetime.strptime(phrase, date_format).date()
+                if explicit_weekday is not None and resolved.weekday() != explicit_weekday:
+                    raise CalendarPhraseError(
+                        "invalid",
+                        "The weekday does not match the extracted calendar date.",
+                    )
+                return resolved
+            except CalendarPhraseError:
+                raise
             except ValueError:
                 continue
         raise CalendarPhraseError("invalid", "The email contains an invalid calendar date.")
@@ -150,6 +199,11 @@ def _resolve_date(expression: str, anchor: datetime | None) -> date:
         try:
             parsed = datetime.strptime(f"{phrase} 2000", date_format)
             resolved = date(anchor.year, parsed.month, parsed.day)
+            if explicit_weekday is not None and resolved.weekday() != explicit_weekday:
+                raise CalendarPhraseError(
+                    "invalid",
+                    "The weekday does not match the extracted calendar date.",
+                )
             if resolved < anchor.date():
                 raise CalendarPhraseError(
                     "ambiguous",
@@ -167,17 +221,55 @@ def _resolve_date(expression: str, anchor: datetime | None) -> date:
     )
 
 
-def _resolve_timezone(expression: str, source_text: str) -> ZoneInfo | timezone:
+def _resolve_timezone(
+    expression: str,
+    source_text: str,
+    default_timezone: str,
+) -> ZoneInfo | timezone:
     value = expression.strip(" \t\r\n.,;:!?")
     if not value:
-        return CALENDAR_TIMEZONE
-    if not _phrase_occurs(value, source_text):
+        try:
+            return ZoneInfo(default_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise CalendarPhraseError(
+                "invalid",
+                "The user's calendar timezone could not be identified.",
+            ) from error
+
+    timezone_aliases = {
+        "ist": "Asia/Kolkata",
+        "india standard time": "Asia/Kolkata",
+        "est": "America/New_York",
+        "edt": "America/New_York",
+        "cst": "America/Chicago",
+        "cdt": "America/Chicago",
+        "mst": "America/Denver",
+        "mdt": "America/Denver",
+        "pst": "America/Los_Angeles",
+        "pdt": "America/Los_Angeles",
+    }
+    aliased_zone = timezone_aliases.get(value.casefold())
+    zone_aliases = {
+        "Asia/Kolkata": ("IST", "India Standard Time"),
+        "America/New_York": ("EST", "EDT"),
+        "America/Chicago": ("CST", "CDT"),
+        "America/Denver": ("MST", "MDT"),
+        "America/Los_Angeles": ("PST", "PDT"),
+    }
+    equivalent_zone_is_stated = any(
+        _phrase_occurs(alias, source_text)
+        for alias in zone_aliases.get(value, ())
+    )
+    if (
+        not _phrase_occurs(value, source_text)
+        and not equivalent_zone_is_stated
+    ):
         raise CalendarPhraseError(
             "invalid",
             "The extracted timezone is not present in the email. Please confirm the meeting timezone.",
         )
-    if value.casefold() in {"ist", "india standard time"}:
-        return CALENDAR_TIMEZONE
+    if aliased_zone:
+        return ZoneInfo(aliased_zone)
     offset_match = re.fullmatch(r"(?:UTC|GMT)?\s*([+-])(\d{2}):?(\d{2})", value, re.I)
     if offset_match:
         sign, hours, minutes = offset_match.groups()
@@ -344,6 +436,9 @@ def resolve_calendar_event_draft(
     *,
     source_text: str,
     received_at: str | None,
+    default_timezone: str = "Asia/Kolkata",
+    preserve_reference_timezone: bool = False,
+    default_missing_time: bool = False,
 ) -> dict[str, Any]:
     """Resolve model-extracted phrases against the email and its received time."""
     title = str(event.get("title") or "Meeting").strip() or "Meeting"
@@ -356,6 +451,7 @@ def resolve_calendar_event_draft(
         "confidence": 0.0,
         "extraction_status": "missing",
         "ambiguity": None,
+        "timezone": None,
     }
 
     date_expression = str(event.get("date_expression") or "").strip()
@@ -376,7 +472,14 @@ def resolve_calendar_event_draft(
         return result
 
     try:
-        event_date = _resolve_date(date_expression, _anchor_in_ist(received_at))
+        event_date = _resolve_date(
+            date_expression,
+            _anchor_in_ist(
+                received_at,
+                timezone_name=default_timezone,
+                preserve_received_timezone=preserve_reference_timezone,
+            ),
+        )
         resolved_date = event_date.isoformat()
         result["date"] = resolved_date
         model_date = str(event.get("date") or "").strip()
@@ -398,31 +501,39 @@ def resolve_calendar_event_draft(
                     "invalid",
                     "The extracted date did not match the date phrase in the email.",
                 )
-        if not start_expression:
+        if not start_expression and not default_missing_time:
             raise CalendarPhraseError(
                 "missing",
                 "No clock time was stated. Review or edit the suggested 10:00-10:30 IST time.",
             )
-        try:
-            start_clock = _parse_clock(start_expression, source_text)
-        except CalendarPhraseError as error:
-            if (
-                error.status == "ambiguous"
-                and not end_expression
-                and not duration_expression
-            ):
-                raise CalendarPhraseError(
-                    "ambiguous",
-                    f"{error} What duration should I use?",
-                ) from error
-            raise
+        if start_expression:
+            try:
+                start_clock = _parse_clock(start_expression, source_text)
+            except CalendarPhraseError as error:
+                if (
+                    error.status == "ambiguous"
+                    and not end_expression
+                    and not duration_expression
+                ):
+                    raise CalendarPhraseError(
+                        "ambiguous",
+                        f"{error} What duration should I use?",
+                    ) from error
+                raise
+        else:
+            start_clock = time(9, 0)
         timezone_expression = str(event.get("timezone") or "").strip()
-        if not timezone_expression:
+        if not timezone_expression and start_expression:
             timezone_expression = _find_explicit_timezone(
                 start_expression,
                 source_text,
             )
-        zone = _resolve_timezone(timezone_expression, source_text)
+        timezone_is_explicit = bool(timezone_expression)
+        zone = _resolve_timezone(
+            timezone_expression,
+            source_text,
+            default_timezone,
+        )
         start = _localize_wall_time(
             datetime.combine(event_date, start_clock),
             zone,
@@ -442,6 +553,8 @@ def resolve_calendar_event_draft(
                 )
         else:
             duration = _duration_minutes(duration_expression, source_text)
+            if duration is None and default_missing_time:
+                duration = 60
             if duration is None:
                 raise CalendarPhraseError(
                     "missing",
@@ -469,5 +582,14 @@ def resolve_calendar_event_draft(
         end_time=end.isoformat(),
         confidence=float(event.get("confidence", 0.0)),
         extraction_status="complete",
+        timezone=(
+            zone.key
+            if isinstance(zone, ZoneInfo) and timezone_is_explicit
+            else (
+                "UTC" + (start.strftime("%z")[:3] + ":" + start.strftime("%z")[3:])
+                if timezone_is_explicit
+                else None
+            )
+        ),
     )
     return result

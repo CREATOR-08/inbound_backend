@@ -11,7 +11,9 @@ from app.agent.state import CalendarEventDraft, CalendarEventListDraft
 from app.api.routes import calendar as calendar_routes
 from app.api.schemas.schemas import CalendarApprovalRequest, EmailActionRequest
 from app.services.calendar import (
+    clear_pending_calendar_draft,
     create_google_calendar_event,
+    has_calendar_conflict,
     normalize_calendar_event_times,
     save_calendar_draft,
 )
@@ -22,7 +24,7 @@ from app.api.routes.calendar import (
 
 
 class CalendarTimestampTests(unittest.TestCase):
-    def test_schedule_reference_timestamp_prefers_request_and_falls_back_to_utc(self):
+    def test_schedule_reference_timestamp_uses_request_or_stored_email_time(self):
         stored = datetime(2026, 10, 28, 15, 0, tzinfo=timezone.utc)
         requested = datetime(2026, 10, 29, 15, 0, tzinfo=timezone.utc)
 
@@ -35,12 +37,7 @@ class CalendarTimestampTests(unittest.TestCase):
             "2026-10-28T15:00:00+00:00",
         )
 
-        before = datetime.now(timezone.utc)
-        fallback = datetime.fromisoformat(_schedule_reference_timestamp(None, None))
-        after = datetime.now(timezone.utc)
-        self.assertEqual(fallback.utcoffset(), timezone.utc.utcoffset(fallback))
-        self.assertLessEqual(before, fallback)
-        self.assertLessEqual(fallback, after)
+        self.assertIsNone(_schedule_reference_timestamp(None, None))
 
     def test_calendar_draft_response_keeps_resolved_date_without_clock_times(self):
         db = MagicMock()
@@ -72,6 +69,23 @@ class CalendarTimestampTests(unittest.TestCase):
         self.assertEqual(response["calendar_event"]["start_time"], "")
         self.assertEqual(response["calendar_event"]["end_time"], "")
 
+    def test_clearing_obsolete_pending_draft_leaves_approved_drafts_untouched(self):
+        pending_db = MagicMock()
+        pending = SimpleNamespace(status="PENDING")
+        pending_db.query.return_value.join.return_value.filter.return_value.first.return_value = pending
+        with patch("app.services.calendar.SessionLocal", return_value=pending_db):
+            clear_pending_calendar_draft("email-1", "user-1")
+        pending_db.delete.assert_called_once_with(pending)
+        pending_db.commit.assert_called_once()
+
+        approved_db = MagicMock()
+        approved = SimpleNamespace(status="APPROVED")
+        approved_db.query.return_value.join.return_value.filter.return_value.first.return_value = approved
+        with patch("app.services.calendar.SessionLocal", return_value=approved_db):
+            clear_pending_calendar_draft("email-1", "user-1")
+        approved_db.delete.assert_not_called()
+        approved_db.commit.assert_not_called()
+
     def test_schedule_rejects_preview_only_when_full_body_is_empty(self):
         user = SimpleNamespace(id="user-1")
         email = SimpleNamespace(
@@ -89,6 +103,16 @@ class CalendarTimestampTests(unittest.TestCase):
                 return_value=(user, "token"),
             ),
             patch.object(calendar_routes, "_get_bearer_token", return_value="token"),
+            patch.object(
+                calendar_routes,
+                "_email_sender_date_header",
+                return_value=None,
+            ),
+            patch.object(
+                calendar_routes,
+                "get_primary_calendar_timezone",
+                return_value="Asia/Kolkata",
+            ),
             patch.object(
                 calendar_routes,
                 "_get_email_action_state",
@@ -133,6 +157,16 @@ class CalendarTimestampTests(unittest.TestCase):
             patch.object(calendar_routes, "_get_bearer_token", return_value="token"),
             patch.object(
                 calendar_routes,
+                "_email_sender_date_header",
+                return_value=None,
+            ),
+            patch.object(
+                calendar_routes,
+                "get_primary_calendar_timezone",
+                return_value="Asia/Kolkata",
+            ),
+            patch.object(
+                calendar_routes,
                 "_get_email_action_state",
                 return_value=(email, None),
             ) as get_email,
@@ -174,6 +208,8 @@ class CalendarTimestampTests(unittest.TestCase):
             scheduler.call_args.args[1],
             "2026-10-29T15:00:00+00:00",
         )
+        self.assertIsNone(scheduler.call_args.args[2])
+        self.assertEqual(scheduler.call_args.args[3], "Asia/Kolkata")
         build_calendar_service.assert_not_called()
         self.assertEqual(response["calendar_event"]["draft_id"], "draft-1")
         self.assertEqual(response["calendar_event"]["status"], "PENDING")
@@ -182,6 +218,7 @@ class CalendarTimestampTests(unittest.TestCase):
             "user-1",
             "Planning",
             event,
+            timezone_name="Asia/Kolkata",
         )
 
     def test_confirmation_calls_calendar_api_and_translates_permission_errors(self):
@@ -204,6 +241,11 @@ class CalendarTimestampTests(unittest.TestCase):
                 return_value=(SimpleNamespace(id="user-1"), "token"),
             ),
             patch.object(calendar_routes, "_get_bearer_token", return_value="token"),
+            patch.object(
+                calendar_routes,
+                "get_primary_calendar_timezone",
+                return_value="Asia/Kolkata",
+            ),
         ):
             for status in (401, 403):
                 with self.subTest(status=status):
@@ -277,6 +319,44 @@ class CalendarTimestampTests(unittest.TestCase):
         )
         self.assertEqual(result["calendar_event"]["confidence"], 0.0)
 
+    def test_schedule_extraction_prefers_sender_date_header_timezone(self):
+        chain = MagicMock()
+        prompt = MagicMock()
+        prompt.__or__.return_value = chain
+        chain.invoke.return_value = CalendarEventListDraft(events=[])
+
+        with (
+            patch("app.agent.nodes.ChatPromptTemplate.from_messages", return_value=prompt),
+            patch("app.agent.nodes.get_model"),
+        ):
+            scheduler_node(
+                {
+                    "email_id": "email-1",
+                    "sender": "sender@example.com",
+                    "subject": "Schedule",
+                    "body": "The event is on Friday.",
+                    "category": None,
+                    "priority": None,
+                    "reply_outline": None,
+                    "suggested_reply": None,
+                    "calendar_event": None,
+                    "is_archived": False,
+                },
+                "2026-12-03T15:15:00Z",
+                "Thu, 03 Dec 2026 10:15:00 -0500",
+                "Asia/Kolkata",
+            )
+
+        prompt_values = chain.invoke.call_args.args[0]
+        self.assertEqual(
+            prompt_values["email_sent_at"],
+            "2026-12-03T10:15:00-05:00",
+        )
+        self.assertEqual(
+            prompt_values["reference_date"],
+            "Thursday, 2026-12-03, Timezone: UTC-05:00",
+        )
+
     def test_multiple_resolved_events_are_returned_as_distinct_items(self):
         chain = MagicMock()
         prompt = MagicMock()
@@ -333,6 +413,7 @@ class CalendarTimestampTests(unittest.TestCase):
                 {
                     "date": "2026-12-03",
                     "time": "19:00",
+                    "timezone": "Asia/Kolkata",
                     "topic": "Planning review",
                     "start_time": "2026-12-03T19:00:00+05:30",
                     "end_time": "2026-12-03T20:00:00+05:30",
@@ -341,6 +422,7 @@ class CalendarTimestampTests(unittest.TestCase):
                 {
                     "date": "2026-12-04",
                     "time": "20:00",
+                    "timezone": "Asia/Kolkata",
                     "topic": "Design review",
                     "start_time": "2026-12-04T20:00:00+05:30",
                     "end_time": "2026-12-04T21:00:00+05:30",
@@ -408,6 +490,16 @@ class CalendarTimestampTests(unittest.TestCase):
             ("2026-10-31T20:05:00+05:30", "2026-10-31T21:05:00+05:30"),
         )
 
+    def test_event_times_are_normalized_to_requested_calendar_timezone(self):
+        self.assertEqual(
+            normalize_calendar_event_times(
+                "2026-10-31T14:35:00Z",
+                "2026-10-31T15:35:00Z",
+                "America/New_York",
+            ),
+            ("2026-10-31T10:35:00-04:00", "2026-10-31T11:35:00-04:00"),
+        )
+
     def test_conversion_crosses_midnight_and_year_boundary(self):
         self.assertEqual(
             normalize_calendar_event_times(
@@ -458,6 +550,54 @@ class CalendarTimestampTests(unittest.TestCase):
                     "timeZone": "Asia/Kolkata",
                 },
             },
+        )
+
+    def test_calendar_payload_uses_extracted_timezone(self):
+        service = MagicMock()
+        service.events.return_value.insert.return_value.execute.return_value = {
+            "id": "event-1"
+        }
+
+        with patch(
+            "app.services.calendar.get_calendar_service",
+            return_value=service,
+        ):
+            create_google_calendar_event(
+                access_token="token",
+                title="Session",
+                start_time="2026-10-31T14:35:00Z",
+                end_time="2026-10-31T15:35:00Z",
+                timezone_name="America/New_York",
+            )
+
+        payload = service.events.return_value.insert.call_args.kwargs["body"]
+        self.assertEqual(payload["start"]["dateTime"], "2026-10-31T10:35:00-04:00")
+        self.assertEqual(payload["start"]["timeZone"], "America/New_York")
+
+    def test_calendar_conflict_query_uses_timezone_aware_window(self):
+        service = MagicMock()
+        service.freebusy.return_value.query.return_value.execute.return_value = {
+            "calendars": {"primary": {"busy": []}}
+        }
+
+        with patch(
+            "app.services.calendar.get_calendar_service",
+            return_value=service,
+        ):
+            has_calendar_conflict(
+                "token",
+                "2026-10-31T14:35:00Z",
+                "2026-10-31T15:35:00Z",
+                "America/New_York",
+            )
+
+        service.freebusy.return_value.query.assert_called_once_with(
+            body={
+                "timeMin": "2026-10-31T10:35:00-04:00",
+                "timeMax": "2026-10-31T11:35:00-04:00",
+                "timeZone": "America/New_York",
+                "items": [{"id": "primary"}],
+            }
         )
 
     def test_end_time_must_be_after_start_time(self):

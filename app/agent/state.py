@@ -43,9 +43,12 @@ class CalendarEventDraft(BaseModel):
         default="",
         description="The exact duration phrase from the email, or empty if not stated.",
     )
-    timezone: str = Field(
-        default="",
-        description="The exact explicit timezone phrase from the email, or empty if none is stated.",
+    timezone: Optional[str] = Field(
+        default=None,
+        description=(
+            "The explicit timezone normalized to an IANA timezone or UTC offset, "
+            "or null when the email does not state one."
+        ),
     )
     attendees: List[str] = Field(default_factory=list, description="Email addresses of attendees.")
     confidence: float = Field(

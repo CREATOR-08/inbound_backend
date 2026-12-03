@@ -60,6 +60,7 @@ class CalendarSingleEventRequest(BaseModel):
   topic: str
   start_time: Optional[str] = None
   end_time: Optional[str] = None
+  timezone: Optional[str] = None
 
 
 class GoogleTokenSyncRequest(BaseModel):

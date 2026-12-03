@@ -30,6 +30,66 @@ def extract(date_phrase, time_phrase="7 PM", **fields):
 
 
 class CalendarExtractionTests(unittest.TestCase):
+    def test_multi_date_weekday_events_resolve_from_sender_date_and_timezone(self):
+        source = (
+            "Saturday, December 5 at 6:00 PM IST; "
+            "Friday, Dec 4 at 2:00 PM IST; "
+            "Tuesday, Dec 8 at 11:00 AM IST; "
+            "Friday, Dec 4, 2026 from 4:30 PM to 5:30 PM IST; "
+            "Thursday, Dec 10"
+        )
+        events = [
+            ("Saturday, December 5", "6:00 PM", ""),
+            ("Friday, Dec 4", "2:00 PM", ""),
+            ("Tuesday, Dec 8", "11:00 AM", ""),
+            ("Friday, Dec 4, 2026", "4:30 PM", "5:30 PM"),
+            ("Thursday, Dec 10", "", ""),
+        ]
+        resolved = [
+            resolve_calendar_event_draft(
+                {
+                    "title": "Scheduled item",
+                    "date_expression": date_phrase,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "timezone": "",
+                    "confidence": 0.9,
+                },
+                source_text=source,
+                received_at="2026-12-03T10:15:00-05:00",
+                default_timezone="Asia/Kolkata",
+                preserve_reference_timezone=True,
+                default_missing_time=True,
+            )
+            for date_phrase, start_time, end_time in events
+        ]
+
+        self.assertEqual(
+            [item["date"] for item in resolved],
+            [
+                "2026-12-05",
+                "2026-12-04",
+                "2026-12-08",
+                "2026-12-04",
+                "2026-12-10",
+            ],
+        )
+        self.assertEqual(
+            [item["start_time"] for item in resolved],
+            [
+                "2026-12-05T18:00:00+05:30",
+                "2026-12-04T14:00:00+05:30",
+                "2026-12-08T11:00:00+05:30",
+                "2026-12-04T16:30:00+05:30",
+                "2026-12-10T09:00:00+05:30",
+            ],
+        )
+        self.assertEqual(
+            resolved[3]["end_time"],
+            "2026-12-04T17:30:00+05:30",
+        )
+        self.assertTrue(all(item["extraction_status"] == "complete" for item in resolved))
+
     def test_tomorrow_and_yesterday_use_received_at_in_ist(self):
         tomorrow = extract("tomorrow")
         yesterday = extract("yesterday")

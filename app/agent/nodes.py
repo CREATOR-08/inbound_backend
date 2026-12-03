@@ -1,7 +1,9 @@
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Iterator, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from langchain_core.prompts import ChatPromptTemplate
 from app.agent.state import (
     EmailAgentState,
@@ -14,7 +16,6 @@ from app.agent.Assistant.config import get_model
 from app.services.gmail import clean_text_for_llm
 from app.services.calendar_extraction import (
     calendar_reference_date,
-    email_received_at_in_ist,
     resolve_calendar_event_draft,
 )
 from app.agent.prompt import SYSTEM_PROMPT
@@ -233,36 +234,85 @@ def stream_draft_reply(state: EmailAgentState) -> Iterator[str]:
                     yield block["text"]
 
 
+def _parse_email_date_header(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Could not parse email Date header for calendar extraction")
+        return None
+    if parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 @traceable(name='scheduler',run_type='chain')
 def scheduler_node(
-    state: EmailAgentState, email_received_at: Optional[str] = None
+    state: EmailAgentState,
+    email_received_at: Optional[str] = None,
+    email_date_header: Optional[str] = None,
+    calendar_timezone: str = "Asia/Kolkata",
 ) -> dict:
     email_body = clean_text_for_llm(state["body"])
     if not email_body:
         raise ValueError("The email has no readable body to extract a meeting from.")
 
-    received_at_ist = email_received_at_in_ist(email_received_at)
-    reference_date = calendar_reference_date(email_received_at)
+    sent_at = _parse_email_date_header(email_date_header)
+    preserve_sender_timezone = sent_at is not None
+    reference_timestamp = (
+        sent_at.isoformat()
+        if sent_at is not None
+        else email_received_at
+    )
+    if reference_timestamp and not preserve_sender_timezone:
+        try:
+            received_at = datetime.fromisoformat(
+                reference_timestamp[:-1] + "+00:00"
+                if reference_timestamp.endswith("Z")
+                else reference_timestamp
+            )
+            if received_at.utcoffset() is None:
+                received_at = received_at.replace(tzinfo=timezone.utc)
+            email_sent_at = received_at.astimezone(
+                ZoneInfo(calendar_timezone)
+            ).isoformat()
+        except (TypeError, ValueError, ZoneInfoNotFoundError):
+            email_sent_at = "unavailable"
+    else:
+        email_sent_at = reference_timestamp or "unavailable"
+    reference_date = calendar_reference_date(
+        reference_timestamp,
+        timezone_name=calendar_timezone,
+        preserve_received_timezone=preserve_sender_timezone,
+    )
     prompt = ChatPromptTemplate.from_messages([
         (
             "system",
-            "Extract only meeting details explicitly supported by the email. "
-            "Return all meeting or event items in the events array. "
-            "When there is one event, still return it as a one-item events array. "
-            "Return date as YYYY-MM-DD, resolved relative to the supplied "
-            "reference date. Put the source phrase in date_expression and "
-            "source clock-time phrases in start_time and end_time. Resolve "
-            "today and tomorrow from the reference date. For a weekday without "
-            "a qualifier or with 'this', choose its nearest occurrence today "
-            "or later; for 'next <weekday>', choose the next occurrence strictly "
-            "after the reference date. Do not infer a clock time, AM/PM, "
-            "duration, or timezone that is not supported by the email. Leave "
-            "missing or unclear fields empty.",
+            "Extract every actionable scheduled event, meeting, deadline, and "
+            "cutoff that has a date from the email. Return each distinct item in "
+            "the events array, including multiple dates in one sentence and "
+            "items that are not called meetings. Do not omit an item because "
+            "its year or clock time is omitted. Return date as YYYY-MM-DD, "
+            "resolved using the supplied email-sent reference date. Put only "
+            "the source date phrase (including a weekday when present) in "
+            "date_expression. Put the exact source start and end clock phrases "
+            "in start_time and end_time so they can be verified. For a date "
+            "without an explicit clock time, leave start_time empty; the "
+            "application will use 09:00. If only a start time is stated, leave "
+            "end_time and duration empty; the application uses a one-hour "
+            "default for multi-item extraction. Resolve today, tomorrow, this "
+            "weekday, and next weekday from the email-sent reference date. "
+            "Normalize an explicitly stated timezone to an IANA timezone or "
+            "UTC offset (for example IST to Asia/Kolkata, EST to "
+            "America/New_York); return null when no timezone is stated. "
+            "Never invent a date or time phrase. Set confidence based on "
+            "whether each item is explicitly supported by the email.",
         ),
         (
             "human",
-            "Reference Date: {reference_date}\n"
-            "Email received at (Asia/Kolkata): {email_received_at}\n"
+            "Email sent at (sender timezone when available): {email_sent_at}\n"
+            "Reference Date and Timezone: {reference_date}\n"
             "Sender: {sender}\nSubject: {subject}\nBody:\n{body}",
         ),
     ])
@@ -274,7 +324,8 @@ def scheduler_node(
         "sender": state["sender"],
         "subject": state["subject"],
         "body": email_body,
-        "email_received_at": received_at_ist or "unavailable",
+        "email_sent_at": email_sent_at,
+        "email_received_at": email_sent_at,
         "reference_date": reference_date,
     })
 
@@ -291,52 +342,47 @@ def scheduler_node(
         ]
     else:
         extracted_events = []
+    multi_event_mode = len(extracted_events) >= 2
     resolved_events = [
         resolve_calendar_event_draft(
             event.model_dump(),
             source_text=source_text,
-            received_at=email_received_at,
+            received_at=reference_timestamp,
+            default_timezone=calendar_timezone,
+            preserve_reference_timezone=preserve_sender_timezone,
+            default_missing_time=multi_event_mode,
         )
         for event in extracted_events
     ]
-    resolved_events = [event for event in resolved_events if event.get("date")]
-    if len(resolved_events) >= 2:
-        complete_events = [
-            event
-            for event in resolved_events
-            if event.get("extraction_status") == "complete"
-            and isinstance(event.get("start_time"), str)
-            and event.get("start_time")
-        ]
-        unique_events = []
-        seen_events = set()
-        for event in complete_events:
-            start_time = event["start_time"]
-            if "T" in start_time:
-                display_time = datetime.fromisoformat(start_time).strftime("%H:%M")
-            else:
-                display_time = str(start_time)
-            key = (event.get("date"), display_time, event.get("title") or "Meeting")
-            if key not in seen_events:
-                seen_events.add(key)
-                unique_events.append({
-                    "date": event.get("date"),
-                    "time": display_time,
+    valid_events = [
+        event
+        for event in resolved_events
+        if event.get("date")
+        and event.get("extraction_status") == "complete"
+        and event.get("start_time")
+        and event.get("end_time")
+    ]
+    if len(valid_events) >= 2:
+        return {
+            "calendar_events": [
+                {
+                    "date": event["date"],
+                    "time": datetime.fromisoformat(
+                        event["start_time"]
+                    ).strftime("%H:%M"),
+                    "timezone": event.get("timezone"),
                     "topic": event.get("title") or "Meeting",
-                    "start_time": start_time,
-                    "end_time": event.get("end_time") or "",
+                    "start_time": event["start_time"],
+                    "end_time": event["end_time"],
                     "has_conflict": False,
-                })
-        if len(unique_events) >= 2:
-            return {"calendar_events": unique_events}
+                }
+                for event in valid_events
+            ]
+        }
     return {
         "calendar_event": (
-            resolve_calendar_event_draft(
-                extracted_events[0].model_dump(),
-                source_text=source_text,
-                received_at=email_received_at,
-            )
-            if extracted_events
+            resolved_events[0]
+            if resolved_events
             else {
                 "title": "Meeting",
                 "date": None,

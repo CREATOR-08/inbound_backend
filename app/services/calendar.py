@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime
 from typing import Any, List, Optional
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -23,6 +23,7 @@ class CalendarDraftAlreadyApprovedError(ValueError):
 
 def _schedule_proposal_times(
     event: dict[str, Any],
+    timezone_name: str = "Asia/Kolkata",
 ) -> tuple[str, str, float, str | None]:
   """Validate and normalize proposed event times."""
   extraction_status = event.get("extraction_status")
@@ -41,6 +42,7 @@ def _schedule_proposal_times(
   start_time, end_time = normalize_calendar_event_times(
       event["start_time"],
       event["end_time"],
+      timezone_name,
   )
   return start_time, end_time, confidence, None
 
@@ -50,11 +52,15 @@ def save_calendar_draft(
     user_id: str,
     subject: str,
     event: dict[str, Any],
+    timezone_name: str = "Asia/Kolkata",
 ) -> dict[str, Any]:
   """Save an authenticated user's pending calendar proposal for later approval."""
   extraction_status = event.get("extraction_status", "complete")
   try:
-    start_time, end_time, confidence, ambiguity = _schedule_proposal_times(event)
+    start_time, end_time, confidence, ambiguity = _schedule_proposal_times(
+        event,
+        timezone_name,
+    )
   except (ValueError, KeyError, TypeError):
     logger.warning(
         "Schedule extraction returned invalid event data for email %s",
@@ -134,12 +140,69 @@ def save_calendar_draft(
     db.close()
 
 
-def normalize_calendar_event_times(start_time: str, end_time: str) -> tuple[str, str]:
-  """Return RFC 3339 event times in Asia/Kolkata without changing their instants."""
+def clear_pending_calendar_draft(email_id: str, user_id: str) -> None:
+  """Remove an obsolete single-event draft before returning fresh multi-date results."""
+  db = SessionLocal()
   try:
-    start = _normalize_calendar_timestamp(start_time)
-    end = _normalize_calendar_timestamp(end_time)
-  except (TypeError, ValueError) as exc:
+    draft = (
+        db.query(CalendarDraft)
+        .join(Email, Email.id == CalendarDraft.email_id)
+        .filter(
+            CalendarDraft.email_id == email_id,
+            Email.user_id == user_id,
+        )
+        .first()
+    )
+    if draft is not None and draft.status == "PENDING":
+      db.delete(draft)
+      db.commit()
+  except Exception:
+    db.rollback()
+    raise
+  finally:
+    db.close()
+
+
+def get_primary_calendar_timezone(access_token: str) -> str:
+  """Return the timezone configured on the authenticated user's primary calendar."""
+  service = get_calendar_service(access_token)
+  timezone_name = None
+  try:
+    calendar = service.calendarList().get(calendarId="primary").execute()
+    timezone_name = calendar.get("timeZone")
+  except Exception:
+    logger.warning(
+        "Could not read the primary calendar timezone; trying calendar settings",
+        exc_info=True,
+    )
+  if not timezone_name:
+    try:
+      setting = service.settings().get(setting="timezone").execute()
+      timezone_name = setting.get("value")
+    except Exception as error:
+      logger.exception("Could not read the Google Calendar timezone setting")
+      raise ValueError(
+          "Unable to determine the user's Google Calendar timezone."
+      ) from error
+  if not isinstance(timezone_name, str) or not timezone_name:
+    raise ValueError("Google Calendar did not provide a primary calendar timezone.")
+  try:
+    return ZoneInfo(timezone_name).key
+  except (ZoneInfoNotFoundError, ValueError) as error:
+    raise ValueError("Google Calendar returned an invalid timezone.") from error
+
+
+def normalize_calendar_event_times(
+    start_time: str,
+    end_time: str,
+    timezone_name: str = "Asia/Kolkata",
+) -> tuple[str, str]:
+  """Return RFC 3339 values in the requested calendar timezone."""
+  try:
+    target_timezone = ZoneInfo(timezone_name)
+    start = _normalize_calendar_timestamp(start_time, target_timezone)
+    end = _normalize_calendar_timestamp(end_time, target_timezone)
+  except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
     raise ValueError(
         "A valid ISO 8601 start_time and end_time are required"
     ) from exc
@@ -150,15 +213,18 @@ def normalize_calendar_event_times(start_time: str, end_time: str) -> tuple[str,
   return start.isoformat(), end.isoformat()
 
 
-def _normalize_calendar_timestamp(value: str) -> datetime:
+def _normalize_calendar_timestamp(
+    value: str,
+    target_timezone: ZoneInfo = CALENDAR_TIMEZONE,
+) -> datetime:
   if "T" not in value:
     raise ValueError("A time component is required")
 
   iso_value = f"{value[:-1]}+00:00" if value.endswith("Z") else value
   parsed = datetime.fromisoformat(iso_value)
   if parsed.utcoffset() is None:
-    parsed = parsed.replace(tzinfo=CALENDAR_TIMEZONE)
-  return parsed.astimezone(CALENDAR_TIMEZONE)
+    parsed = parsed.replace(tzinfo=target_timezone)
+  return parsed.astimezone(target_timezone)
 
 
 def get_calendar_service(access_token: str):
@@ -171,9 +237,14 @@ def has_calendar_conflict(
   access_token: str,
   start_time: str,
   end_time: str,
+  timezone_name: str = "Asia/Kolkata",
 ) -> bool:
   """Return whether a time window overlaps an event in the primary calendar."""
-  start_time, end_time = normalize_calendar_event_times(start_time, end_time)
+  start_time, end_time = normalize_calendar_event_times(
+      start_time,
+      end_time,
+      timezone_name,
+  )
   service = get_calendar_service(access_token)
   response = (
       service.freebusy()
@@ -181,6 +252,7 @@ def has_calendar_conflict(
           body={
               "timeMin": start_time,
               "timeMax": end_time,
+              "timeZone": timezone_name,
               "items": [{"id": "primary"}],
           }
       )
@@ -197,9 +269,14 @@ def create_google_calendar_event(
     end_time: str,
     attendees: Optional[List[str]] = None,
     description: Optional[str] = None,
+    timezone_name: str = "Asia/Kolkata",
 ) -> dict:
   """Creates a confirmed event in the user's primary Google Calendar."""
-  start_time, end_time = normalize_calendar_event_times(start_time, end_time)
+  start_time, end_time = normalize_calendar_event_times(
+      start_time,
+      end_time,
+      timezone_name,
+  )
   service = get_calendar_service(access_token)
 
   event_payload = {
@@ -207,11 +284,11 @@ def create_google_calendar_event(
       "description": description or "Scheduled via MailFlow AI",
       "start": {
           "dateTime": start_time,
-          "timeZone": "Asia/Kolkata",
+          "timeZone": timezone_name,
       },
       "end": {
           "dateTime": end_time,
-          "timeZone": "Asia/Kolkata",
+          "timeZone": timezone_name,
       },
   }
 
