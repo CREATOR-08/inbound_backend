@@ -1273,6 +1273,66 @@ def sync_initial_emails(
         ) from exc
 
 
+def _prepare_demo_full_mailbox_backfill(db: Session, user: UserAccount) -> bool:
+    """Re-run the initial import for demo accounts that only have recent mail stored."""
+    demo_email = os.getenv("DEMO_USER_EMAIL", "").strip()
+    user_email = (user.email or "").strip()
+    if (
+        not demo_email
+        or user_email.casefold() != demo_email.casefold()
+        or user.initial_sync_status != "completed"
+        or user.initial_sync_completed_at is None
+        or user.initial_sync_eligible
+        or user.incremental_sync_status == "running"
+    ):
+        return False
+
+    oldest_received_at = (
+        db.query(func.min(Email.created_at))
+        .filter(Email.user_id == user.id)
+        .scalar()
+    )
+    if oldest_received_at is not None:
+        if not isinstance(oldest_received_at, datetime):
+            return False
+        if oldest_received_at.tzinfo is None or oldest_received_at.utcoffset() is None:
+            oldest_received_at = oldest_received_at.replace(tzinfo=timezone.utc)
+        if oldest_received_at < datetime.now(timezone.utc) - timedelta(days=3):
+            return False
+
+    reset = (
+        db.query(UserAccount)
+        .filter(
+            UserAccount.id == user.id,
+            UserAccount.initial_sync_status == "completed",
+            UserAccount.initial_sync_completed_at.isnot(None),
+            UserAccount.initial_sync_eligible.is_(False),
+            or_(
+                UserAccount.incremental_sync_status.is_(None),
+                UserAccount.incremental_sync_status != "running",
+            ),
+        )
+        .update(
+            {
+                UserAccount.initial_sync_status: "not_started",
+                UserAccount.initial_sync_completed_at: None,
+                UserAccount.initial_sync_eligible: True,
+                UserAccount.updated_at: datetime.now(timezone.utc),
+            },
+            synchronize_session=False,
+        )
+    )
+    if not reset:
+        return False
+    db.commit()
+    db.refresh(user)
+    logger.info(
+        "Scheduling full mailbox backfill for demo account user_id=%s",
+        user.id,
+    )
+    return True
+
+
 @router.get(
     "/emails/sync-initial/status",
     response_model=InitialSyncStatusResponse,
@@ -1287,6 +1347,7 @@ def get_initial_sync_status(
         timing_context="get_initial_sync_status",
         skip_cached_token_persistence=True,
     )
+    _prepare_demo_full_mailbox_backfill(db, user)
     initial_sync_status = getattr(user, "initial_sync_status", None)
     if (
         user.initial_sync_eligible

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Lock
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from fastapi import BackgroundTasks, HTTPException, Response
 from fastapi.testclient import TestClient
@@ -145,6 +145,96 @@ def _pubsub_request(payload: dict) -> PubSubPushRequest:
 
 
 class InitialEmailSyncEndpointTests(unittest.TestCase):
+    def test_completed_demo_account_with_only_recent_mail_is_queued_for_backfill(self):
+        user = _sync_user(
+            status="completed",
+            completed_at=datetime.now(timezone.utc) - timedelta(days=1),
+        )
+        user.email = " FakeDemo@Example.com "
+        user.initial_sync_eligible = False
+        recent_mail_query = MagicMock()
+        recent_mail_query.filter.return_value.scalar.return_value = (
+            datetime.now(timezone.utc) - timedelta(days=1)
+        )
+        reset_user_query = MagicMock()
+        reset_user_query.filter.return_value.update.return_value = 1
+        db = MagicMock()
+        db.query.side_effect = [recent_mail_query, reset_user_query]
+
+        with patch.dict(
+            os.environ,
+            {"DEMO_USER_EMAIL": "fakedemo@example.com"},
+        ):
+            result = emails._prepare_demo_full_mailbox_backfill(db, user)
+
+        self.assertTrue(result)
+        reset_values = reset_user_query.filter.return_value.update.call_args.args[0]
+        self.assertEqual(reset_values[UserAccount.initial_sync_status], "not_started")
+        self.assertIsNone(reset_values[UserAccount.initial_sync_completed_at])
+        self.assertTrue(reset_values[UserAccount.initial_sync_eligible])
+        db.commit.assert_called_once()
+
+    def test_completed_demo_account_with_older_mail_is_not_reimported(self):
+        user = _sync_user(
+            status="completed",
+            completed_at=datetime.now(timezone.utc) - timedelta(days=10),
+        )
+        user.email = "demo@example.com"
+        user.initial_sync_eligible = False
+        db = MagicMock()
+        db.query.return_value.filter.return_value.scalar.return_value = (
+            datetime.now(timezone.utc) - timedelta(days=10)
+        )
+
+        with patch.dict(os.environ, {"DEMO_USER_EMAIL": "DEMO@example.com"}):
+            result = emails._prepare_demo_full_mailbox_backfill(db, user)
+
+        self.assertFalse(result)
+        db.commit.assert_not_called()
+        db.query.assert_called_once()
+
+    def test_sync_status_exposes_demo_backfill_as_an_initial_import(self):
+        user = _sync_user(
+            status="completed",
+            completed_at=datetime.now(timezone.utc) - timedelta(days=1),
+        )
+        user.email = "demo@example.com"
+        user.initial_sync_eligible = False
+        recent_mail_query = MagicMock()
+        recent_mail_query.filter.return_value.scalar.return_value = (
+            datetime.now(timezone.utc) - timedelta(days=1)
+        )
+        reset_user_query = MagicMock()
+        reset_user_query.filter.return_value.update.return_value = 1
+        count_query = MagicMock()
+        count_query.filter.return_value.scalar.return_value = 3
+        db = MagicMock()
+        db.query.side_effect = [recent_mail_query, reset_user_query, count_query]
+
+        def refresh_user(account):
+            account.initial_sync_status = "not_started"
+            account.initial_sync_completed_at = None
+            account.initial_sync_eligible = True
+
+        db.refresh.side_effect = refresh_user
+        with (
+            patch.dict(os.environ, {"DEMO_USER_EMAIL": "DEMO@example.com"}),
+            patch.object(
+                emails,
+                "_resolve_user_account",
+                return_value=(user, "token"),
+            ),
+        ):
+            result = emails.get_initial_sync_status(
+                authorization="Bearer token",
+                db=db,
+            )
+
+        self.assertEqual(result.status, "not_started")
+        self.assertEqual(result.account_status, "new")
+        self.assertEqual(result.sync_mode, "initial")
+        self.assertEqual(result.stored_email_count, 3)
+
     def test_initial_message_fetches_are_bounded_and_deduplicated(self):
         started_together = Barrier(3)
         active_lock = Lock()
