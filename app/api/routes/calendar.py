@@ -50,14 +50,21 @@ def schedule_single_calendar_event(
     try:
         date_value = req.date.strip()
         time_value = req.time.strip()
-        if "T" in time_value:
-            start_time = time_value
+        if isinstance(req.start_time, str) and req.start_time.strip():
+            start_time = req.start_time.strip()
         else:
-            start_time = f"{date_value}T{time_value}:00+05:30"
-        start_time, end_time = normalize_calendar_event_times(
-            start_time,
-            (datetime.fromisoformat(start_time) + timedelta(minutes=60)).isoformat(),
-        )
+            if "T" in time_value:
+                start_time = time_value
+            else:
+                start_time = f"{date_value}T{time_value}:00+05:30"
+        if isinstance(req.end_time, str) and req.end_time.strip():
+            end_time = req.end_time.strip()
+        else:
+            end_time = (
+                datetime.fromisoformat(start_time)
+                + timedelta(minutes=60)
+            ).isoformat()
+        start_time, end_time = normalize_calendar_event_times(start_time, end_time)
         created = create_google_calendar_event(
             access_token=token,
             title=req.topic.strip() or "Meeting",
@@ -168,10 +175,20 @@ def generate_schedule(
                 date = item.get("date")
                 time_value = item.get("time")
                 topic = item.get("topic") or "Meeting"
+                if (
+                    not isinstance(date, str)
+                    or not date
+                    or not isinstance(time_value, str)
+                    or not time_value
+                ):
+                    continue
                 has_conflict = False
                 try:
                     start = None
-                    if isinstance(time_value, str):
+                    start_time_value = item.get("start_time")
+                    if isinstance(start_time_value, str) and "T" in start_time_value:
+                        start = datetime.fromisoformat(start_time_value)
+                    elif isinstance(time_value, str):
                         if "T" in time_value:
                             start = datetime.fromisoformat(time_value)
                         elif date:
@@ -191,12 +208,15 @@ def generate_schedule(
                     "date": date,
                     "time": time_value,
                     "topic": topic,
+                    "start_time": item.get("start_time") or "",
+                    "end_time": item.get("end_time") or "",
                     "has_conflict": has_conflict,
                 })
-            return {
-                "confirmation_required": True,
-                "calendar_events": items,
-            }
+            if len(items) >= 2:
+                return {
+                    "confirmation_required": True,
+                    "calendar_events": items,
+                }
 
         if not isinstance(event, dict):
             raise HTTPException(

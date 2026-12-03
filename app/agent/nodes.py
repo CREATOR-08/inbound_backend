@@ -301,22 +301,34 @@ def scheduler_node(
     ]
     resolved_events = [event for event in resolved_events if event.get("date")]
     if len(resolved_events) >= 2:
-        return {
-            "calendar_events": [
-                {
+        complete_events = [
+            event
+            for event in resolved_events
+            if event.get("extraction_status") == "complete"
+            and isinstance(event.get("start_time"), str)
+            and event.get("start_time")
+        ]
+        unique_events = []
+        seen_events = set()
+        for event in complete_events:
+            start_time = event["start_time"]
+            if "T" in start_time:
+                display_time = datetime.fromisoformat(start_time).strftime("%H:%M")
+            else:
+                display_time = str(start_time)
+            key = (event.get("date"), display_time, event.get("title") or "Meeting")
+            if key not in seen_events:
+                seen_events.add(key)
+                unique_events.append({
                     "date": event.get("date"),
-                    "time": (
-                        datetime.fromisoformat(event["start_time"]).strftime("%H:%M")
-                        if isinstance(event.get("start_time"), str)
-                        and event.get("start_time")
-                        else ""
-                    ),
+                    "time": display_time,
                     "topic": event.get("title") or "Meeting",
+                    "start_time": start_time,
+                    "end_time": event.get("end_time") or "",
                     "has_conflict": False,
-                }
-                for event in resolved_events
-            ]
-        }
+                })
+        if len(unique_events) >= 2:
+            return {"calendar_events": unique_events}
     return {
         "calendar_event": (
             resolve_calendar_event_draft(

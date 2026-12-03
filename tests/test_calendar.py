@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from googleapiclient.errors import HttpError
 
 from app.agent.nodes import scheduler_node
-from app.agent.state import CalendarEventDraft
+from app.agent.state import CalendarEventDraft, CalendarEventListDraft
 from app.api.routes import calendar as calendar_routes
 from app.api.schemas.schemas import CalendarApprovalRequest, EmailActionRequest
 from app.services.calendar import (
@@ -276,6 +276,78 @@ class CalendarTimestampTests(unittest.TestCase):
             "Let's meet next Monday.",
         )
         self.assertEqual(result["calendar_event"]["confidence"], 0.0)
+
+    def test_multiple_resolved_events_are_returned_as_distinct_items(self):
+        chain = MagicMock()
+        prompt = MagicMock()
+        prompt.__or__.return_value = chain
+        chain.invoke.return_value = CalendarEventListDraft(events=[
+            CalendarEventDraft(
+                title="Planning review",
+                date="2026-12-03",
+                date_expression="Thursday",
+                start_time="7 PM",
+                end_time="",
+                duration="1 hour",
+                timezone="IST",
+                attendees=[],
+                confidence=0.95,
+            ),
+            CalendarEventDraft(
+                title="Design review",
+                date="2026-12-04",
+                date_expression="Friday",
+                start_time="8 PM",
+                end_time="",
+                duration="1 hour",
+                timezone="IST",
+                attendees=[],
+                confidence=0.95,
+            ),
+        ])
+
+        with (
+            patch("app.agent.nodes.ChatPromptTemplate.from_messages", return_value=prompt),
+            patch("app.agent.nodes.get_model"),
+        ):
+            result = scheduler_node(
+                {
+                    "email_id": "email-1",
+                    "sender": "sender@example.com",
+                    "subject": "Two reviews",
+                    "body": "Thursday at 7 PM IST for 1 hour is Planning review. Friday at 8 PM IST for 1 hour is Design review.",
+                    "category": None,
+                    "priority": None,
+                    "reply_outline": None,
+                    "suggested_reply": None,
+                    "calendar_event": None,
+                    "is_archived": False,
+                },
+                "2026-12-02T03:30:00Z",
+            )
+
+        self.assertIn("calendar_events", result)
+        self.assertEqual(
+            result["calendar_events"],
+            [
+                {
+                    "date": "2026-12-03",
+                    "time": "19:00",
+                    "topic": "Planning review",
+                    "start_time": "2026-12-03T19:00:00+05:30",
+                    "end_time": "2026-12-03T20:00:00+05:30",
+                    "has_conflict": False,
+                },
+                {
+                    "date": "2026-12-04",
+                    "time": "20:00",
+                    "topic": "Design review",
+                    "start_time": "2026-12-04T20:00:00+05:30",
+                    "end_time": "2026-12-04T21:00:00+05:30",
+                    "has_conflict": False,
+                },
+            ],
+        )
 
     def test_ambiguous_schedule_does_not_keep_model_generated_timestamps(self):
         start_time, end_time, confidence, ambiguity = _schedule_proposal_times(
