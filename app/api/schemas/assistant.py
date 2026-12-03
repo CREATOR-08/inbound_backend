@@ -304,11 +304,23 @@ class EmailQueryResult(BaseModel):
     query_spec: EmailQuerySpec
 
 
+class AssistantDraftContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email_id: str | None = Field(default=None, max_length=500)
+    to: str | None = Field(default=None, max_length=500)
+    subject: str | None = Field(default=None, max_length=500)
+    body: str = Field(min_length=1, max_length=12_000)
+
+
 class AssistantCommandRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8_000)
     session_id: str = Field(min_length=1, max_length=200)
     page_context: dict[str, Any] = Field(default_factory=dict)
     conversation_history: list[dict[str, str]] = Field(default_factory=list, max_length=20)
+    messages: list[dict[str, str]] | None = Field(default=None, max_length=10)
+    active_email_id: str | None = Field(default=None, max_length=500)
+    latest_draft: AssistantDraftContext | None = None
     query_context: EmailQuerySpec | None = None
     approved_workflow: list[WorkflowStep] | None = Field(default=None, max_length=10)
     confirm_workflow: bool = False

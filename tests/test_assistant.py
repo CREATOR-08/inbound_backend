@@ -16,7 +16,9 @@ from app.agent.Assistant.config import get_model
 from app.agent.Assistant.graph import assistant_graph
 from app.api import dependencies
 from app.api.dependencies import AuthenticatedUser
+from app.api.routes.assistant import _assistant_input
 from app.api.schemas.assistant import (
+    AssistantCommandRequest,
     AssistantResponse,
     EmailFilter,
     EmailQuerySpec,
@@ -136,6 +138,135 @@ class AssistantGraphTests(unittest.TestCase):
             })
         get_model.assert_called_once_with("reasoning")
         self.assertEqual(update["response"]["message"], "A concise answer.")
+
+    def test_assistant_request_maps_chat_messages_and_draft_context(self):
+        request = AssistantCommandRequest(
+            message="Make it shorter",
+            session_id="session-1",
+            page_context={"page": "inbox", "selected_email_id": None},
+            messages=[{"role": "assistant", "content": "Previous draft"}],
+            active_email_id="email-1",
+            latest_draft={
+                "email_id": "email-1",
+                "to": "person@example.com",
+                "subject": "Re: Planning",
+                "body": "Hello, this is the exact previous draft.",
+            },
+        )
+
+        payload = _assistant_input(request, SimpleNamespace(id="user-1"))
+
+        self.assertEqual(payload["conversation_history"], request.messages)
+        self.assertEqual(payload["page_context"]["selected_email_id"], "email-1")
+        self.assertEqual(payload["active_email_id"], "email-1")
+        self.assertEqual(
+            payload["latest_draft"]["body"],
+            "Hello, this is the exact previous draft.",
+        )
+
+    def test_chat_context_recovers_prior_draft_and_keeps_email_id(self):
+        context = nodes.load_session_context({
+            "user_id": "user-1",
+            "message": "Change Ananya to Anu",
+            "active_email_id": "email-1",
+            "page_context": {"page": "inbox", "selected_email_id": None},
+            "conversation_history": [
+                {"role": "user", "content": "Draft a reply"},
+                {"role": "assistant", "content": "Hello Ananya, thank you."},
+            ],
+        })
+
+        self.assertEqual(context["active_email_id"], "email-1")
+        self.assertEqual(context["page_context"]["selected_email_id"], "email-1")
+        self.assertEqual(context["latest_draft"]["body"], "Hello Ananya, thank you.")
+
+    def test_followup_revision_uses_latest_draft_without_open_email(self):
+        state = {
+            "message": "Change name from Ananya to Anu",
+            "active_email_id": "email-1",
+            "latest_draft": {
+                "email_id": "email-1",
+                "to": "person@example.com",
+                "subject": "Re: Planning",
+                "body": "Hello Ananya, thank you for the update.",
+            },
+            "retrieved_context": {"selected_email_unavailable": True},
+            "task_intent": "GENERATE_REPLY",
+            "conversation_history": [
+                {"role": "user", "content": "Draft a reply"},
+                {"role": "assistant", "content": "Hello Ananya, thank you for the update."},
+            ],
+        }
+        with (
+            patch.object(nodes, "_invoke_structured") as classify,
+            patch.object(nodes, "_invoke_text", return_value="Hello Anu, thank you for the update.") as revise,
+        ):
+            intent = nodes.classify_intent(state)
+            answer = nodes.answer_question(state)["response"]
+
+        classify.assert_not_called()
+        self.assertEqual(intent["task_intent"], "GENERATE_REPLY")
+        self.assertFalse(intent["multi_step"])
+        self.assertIn("Hello Ananya, thank you for the update.", revise.call_args.args[1])
+        self.assertEqual(answer["message"], "Hello Anu, thank you for the update.")
+        self.assertEqual(
+            answer["data"]["latest_draft"]["email_id"],
+            "email-1",
+        )
+
+    def test_graph_routes_followup_revision_without_reopening_email(self):
+        with (
+            patch.object(nodes, "get_email_for_user", return_value=None),
+            patch.object(
+                nodes,
+                "_invoke_text",
+                return_value="Hello Anu, thank you for the update.",
+            ) as revise,
+        ):
+            result = assistant_graph.invoke({
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "message": "Change name from Ananya to Anu",
+                "active_email_id": "email-1",
+                "latest_draft": {
+                    "email_id": "email-1",
+                    "to": "person@example.com",
+                    "subject": "Re: Planning",
+                    "body": "Hello Ananya, thank you for the update.",
+                },
+                "page_context": {"page": "inbox", "selected_email_id": None},
+                "conversation_history": [
+                    {"role": "user", "content": "Draft a reply"},
+                    {"role": "assistant", "content": "Hello Ananya, thank you for the update."},
+                ],
+            })
+
+        revise.assert_called_once()
+        self.assertIn(
+            "Hello Ananya, thank you for the update.",
+            revise.call_args.args[1],
+        )
+        self.assertEqual(
+            result["response"]["message"],
+            "Hello Anu, thank you for the update.",
+        )
+        self.assertEqual(
+            result["response"]["data"]["latest_draft"]["email_id"],
+            "email-1",
+        )
+
+    def test_reply_without_email_or_existing_draft_requests_email(self):
+        response = nodes.answer_question({
+            "message": "Write a reply",
+            "task_intent": "GENERATE_REPLY",
+            "retrieved_context": {},
+            "page_context": {"page": "inbox", "selected_email_id": None},
+        })["response"]
+
+        self.assertEqual(
+            response["message"],
+            "Select or reopen the email you want to reply to, then try again.",
+        )
 
     def test_question_fetches_selected_email_only_when_relevant(self):
         state = {

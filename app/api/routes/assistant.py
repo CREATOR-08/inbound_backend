@@ -19,12 +19,25 @@ def _assistant_input(
     request: AssistantCommandRequest,
     current_user: AuthenticatedUser,
 ) -> dict[str, Any]:
+    page_context = dict(request.page_context)
+    if request.active_email_id and not page_context.get("selected_email_id"):
+        page_context["selected_email_id"] = request.active_email_id
     return {
         "user_id": current_user.id,
         "session_id": request.session_id,
         "message": request.message,
-        "page_context": request.page_context,
-        "conversation_history": request.conversation_history,
+        "page_context": page_context,
+        "conversation_history": (
+            request.messages
+            if request.messages is not None
+            else request.conversation_history
+        ),
+        "active_email_id": request.active_email_id,
+        "latest_draft": (
+            request.latest_draft.model_dump(mode="json")
+            if request.latest_draft is not None
+            else None
+        ),
         "query_context": (
             request.query_context.model_dump(mode="json")
             if request.query_context is not None

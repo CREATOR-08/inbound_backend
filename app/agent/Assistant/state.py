@@ -32,6 +32,8 @@ class AssistantState(TypedDict, total=False):
     # Context supplied by the application. Do not assume it is trusted.
     page_context: dict[str, Any]
     conversation_history: list[dict[str, str]]
+    active_email_id: str | None
+    latest_draft: dict[str, Any] | None
 
     # Graph routing and intermediate data
     intent: Intent
