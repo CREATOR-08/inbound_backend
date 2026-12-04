@@ -30,31 +30,65 @@ logger = logging.getLogger(__name__)
 def login_demo_user(db: Session = Depends(get_db)) -> dict[str, str]:
     demo_email = os.getenv("DEMO_USER_EMAIL")
     demo_mode = os.getenv("ENABLE_DEMO_MODE")
+    logger.info(
+        "DEMO_SYNC event=login_requested email_configured=%s mode_configured=%s",
+        bool(demo_email and demo_email.strip()),
+        demo_mode is not None,
+    )
     if (
         (demo_mode is not None and demo_mode.strip().lower() != "true")
         or (demo_mode is None and not (demo_email and demo_email.strip()))
     ):
+        logger.warning("DEMO_SYNC event=login_rejected reason=demo_mode_disabled")
         raise HTTPException(status_code=403, detail="Demo mode is disabled.")
 
     if not demo_email or not demo_email.strip():
+        logger.error("DEMO_SYNC event=login_rejected reason=demo_account_unconfigured")
         raise HTTPException(
             status_code=503,
             detail="Demo account is not configured.",
         )
 
-    user = (
-        db.query(UserAccount)
-        .filter(func.lower(UserAccount.email) == demo_email.strip().lower())
-        .first()
+    normalized_email = demo_email.strip().lower()
+    logger.info(
+        "DEMO_SYNC event=account_lookup_started email=%s",
+        normalized_email,
     )
+    try:
+        user = (
+            db.query(UserAccount)
+            .filter(func.lower(UserAccount.email) == normalized_email)
+            .first()
+        )
+    except Exception:
+        logger.exception(
+            "DEMO_SYNC event=account_lookup_failed email=%s",
+            normalized_email,
+        )
+        raise
     if user is None:
+        logger.warning(
+            "DEMO_SYNC event=login_rejected reason=demo_account_not_found email=%s",
+            normalized_email,
+        )
         raise HTTPException(status_code=404, detail="Demo account not found.")
     if not user.access_token:
+        logger.error(
+            "DEMO_SYNC event=login_rejected "
+            "reason=demo_access_token_missing email=%s user_id=%s",
+            normalized_email,
+            user.id,
+        )
         raise HTTPException(
             status_code=503,
             detail="Demo account authentication is unavailable.",
         )
 
+    logger.info(
+        "DEMO_SYNC event=login_succeeded email=%s user_id=%s",
+        normalized_email,
+        user.id,
+    )
     return {
         "access_token": user.access_token,
         "token_type": "bearer",

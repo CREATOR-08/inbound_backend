@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
+from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google.auth.exceptions import RefreshError
@@ -356,6 +357,7 @@ def fetch_new_message_ids_from_history(
     token_expiry: Optional[datetime] = None,
     on_token_refresh: Optional[TokenRefreshCallback] = None,
     history_types: Optional[List[str]] = None,
+    log_context: Optional[str] = None,
 ) -> Tuple[List[str], str, str]:
     """Queries Gmail History API for all messages added to INBOX since start_history_id.
 
@@ -367,9 +369,12 @@ def fetch_new_message_ids_from_history(
     new_ids: set[str] = set()
     latest_history_id = start_history_id
     page_token = None
+    page_number = 0
 
     try:
         while True:
+            page_number += 1
+            page_started_at = perf_counter()
             resp = (
                 service.users()
                 .history()
@@ -384,7 +389,8 @@ def fetch_new_message_ids_from_history(
 
             latest_history_id = resp.get("historyId", latest_history_id)
 
-            for record in resp.get("history", []):
+            history_records = resp.get("history", [])
+            for record in history_records:
                 for added in record.get("messagesAdded", []):
                     msg = added.get("message", {})
                     message_id = msg.get("id")
@@ -401,6 +407,18 @@ def fetch_new_message_ids_from_history(
                             new_ids.add(msg["id"])
 
             page_token = resp.get("nextPageToken")
+            if log_context:
+                logger.info(
+                    "%s event=gmail_history_page_completed "
+                    "page=%s history_record_count=%s unique_message_count=%s "
+                    "has_next_page=%s duration_ms=%.1f",
+                    log_context,
+                    page_number,
+                    len(history_records),
+                    len(new_ids),
+                    bool(page_token),
+                    (perf_counter() - page_started_at) * 1000,
+                )
             if not page_token:
                 break
     except Exception as e:
@@ -409,14 +427,33 @@ def fetch_new_message_ids_from_history(
                 e, access_token, active_token
             )
             status = getattr(getattr(e, "resp", None), "status", None)
+            if log_context:
+                logger.exception(
+                    "%s event=gmail_history_page_failed "
+                    "page=%s http_status=%s exception_type=%s",
+                    log_context,
+                    page_number,
+                    status,
+                    type(e).__name__,
+                )
             if status == 401 and not refresh_token:
                 raise GmailReauthorizationRequired(
                     "Reconnect your Google account to restore Gmail synchronization."
                 ) from e
+        elif log_context:
+            logger.exception(
+                "%s event=gmail_history_page_failed "
+                "page=%s exception_type=%s",
+                log_context,
+                page_number,
+                type(e).__name__,
+            )
         # History IDs expire after ~1-4 weeks; 404 indicates history window lapsed
         if "History id not found" in str(e) or "404" in str(e):
             logger.warning(
-                "History ID %s expired. Returning empty set.", start_history_id
+                "%sHistory ID %s expired. Returning empty set.",
+                f"{log_context} " if log_context else "",
+                start_history_id,
             )
             if raise_on_expired:
                 raise GmailHistoryCursorExpired(
@@ -435,6 +472,7 @@ def list_message_ids(
     token_expiry: Optional[datetime] = None,
     on_token_refresh: Optional[TokenRefreshCallback] = None,
     include_spam_trash: bool = False,
+    log_context: Optional[str] = None,
 ) -> Tuple[List[str], str]:
     """Lists every Gmail message matching a query, following all result pages."""
     service, active_token = get_gmail_service_from_token(
@@ -442,8 +480,11 @@ def list_message_ids(
     )
     message_ids: List[str] = []
     page_token = None
+    page_number = 0
 
     while True:
+        page_number += 1
+        page_started_at = perf_counter()
         try:
             response = (
                 service.users()
@@ -462,17 +503,39 @@ def list_message_ids(
                 exc, access_token, active_token
             )
             status = getattr(getattr(exc, "resp", None), "status", None)
+            if log_context:
+                logger.exception(
+                    "%s event=gmail_message_list_page_failed "
+                    "page=%s http_status=%s exception_type=%s",
+                    log_context,
+                    page_number,
+                    status,
+                    type(exc).__name__,
+                )
             if status == 401 and not refresh_token:
                 raise GmailReauthorizationRequired(
                     "Reconnect your Google account to restore Gmail synchronization."
                 ) from exc
             raise
-        message_ids.extend(
+        page_message_ids = [
             message["id"]
             for message in response.get("messages", [])
             if message.get("id")
-        )
+        ]
+        message_ids.extend(page_message_ids)
         page_token = response.get("nextPageToken")
+        if log_context:
+            logger.info(
+                "%s event=gmail_message_list_page_completed "
+                "page=%s page_message_count=%s total_message_count=%s "
+                "has_next_page=%s duration_ms=%.1f",
+                log_context,
+                page_number,
+                len(page_message_ids),
+                len(message_ids),
+                bool(page_token),
+                (perf_counter() - page_started_at) * 1000,
+            )
         if not page_token:
             break
 

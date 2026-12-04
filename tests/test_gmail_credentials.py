@@ -32,15 +32,19 @@ class GmailCredentialTests(unittest.TestCase):
                 "messages": [{"id": "message-2"}, {"id": "message-1"}],
             },
         ]
-        with patch.object(
-            gmail,
-            "get_gmail_service_from_token",
-            return_value=(service, "access-token"),
+        with (
+            patch.object(
+                gmail,
+                "get_gmail_service_from_token",
+                return_value=(service, "access-token"),
+            ),
+            self.assertLogs(gmail.logger, level="INFO") as captured,
         ):
             message_ids, active_token = gmail.list_message_ids(
                 "access-token",
                 query="",
                 include_spam_trash=True,
+                log_context="DEMO_SYNC",
             )
 
         self.assertEqual(message_ids, ["message-1", "message-2"])
@@ -57,6 +61,10 @@ class GmailCredentialTests(unittest.TestCase):
                 call.kwargs["includeSpamTrash"] is True
                 for call in list_request.call_args_list
             )
+        )
+        self.assertIn(
+            "DEMO_SYNC event=gmail_message_list_page_completed page=2",
+            "\n".join(captured.output),
         )
 
     def test_new_account_insert_is_conflict_safe_and_marks_initial_eligibility(self):
@@ -175,14 +183,18 @@ class GmailCredentialTests(unittest.TestCase):
             },
         ]
 
-        with patch.object(
-            gmail,
-            "get_gmail_service_from_token",
-            return_value=(service, "access-token"),
+        with (
+            patch.object(
+                gmail,
+                "get_gmail_service_from_token",
+                return_value=(service, "access-token"),
+            ),
+            self.assertLogs(gmail.logger, level="INFO") as captured,
         ):
             result = gmail.fetch_new_message_ids_from_history(
                 access_token="access-token",
                 start_history_id="123",
+                log_context="DEMO_SYNC",
             )
 
         self.assertEqual(set(result[0]), {"message-1", "message-3"})
@@ -192,6 +204,10 @@ class GmailCredentialTests(unittest.TestCase):
         self.assertEqual(
             history_list.call_args_list[1].kwargs["pageToken"],
             "next-page",
+        )
+        self.assertIn(
+            "DEMO_SYNC event=gmail_history_page_completed page=2",
+            "\n".join(captured.output),
         )
 
     def test_history_message_without_label_ids_is_fetched_for_inbox_validation(self):

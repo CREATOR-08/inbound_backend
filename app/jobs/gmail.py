@@ -4,7 +4,7 @@ from sqlalchemy import func
 
 from app.db.database import SessionLocal
 from app.db.models import UserAccount
-from app.jobs.reliability import log_job_failure
+from app.jobs.reliability import demo_lifetime_sync_job_id, log_job_failure
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +50,16 @@ def run_initial_gmail_sync_job(user_id: str) -> None:
 
 
 def run_demo_lifetime_gmail_sync_job(user_id: str) -> None:
-    from app.api.routes.emails import sync_demo_lifetime_emails
-
+    job_id = demo_lifetime_sync_job_id(user_id)
+    logger.info(
+        "DEMO_SYNC event=worker_job_started "
+        "email=fakehimanshu1@gmail.com user_id=%s job_id=%s",
+        user_id,
+        job_id,
+    )
     try:
+        from app.api.routes.emails import sync_demo_lifetime_emails
+
         sync_demo_lifetime_emails(user_id)
     except Exception as error:
         retryable, retries_left = log_job_failure(
@@ -61,26 +68,44 @@ def run_demo_lifetime_gmail_sync_job(user_id: str) -> None:
             error,
             user_id=user_id,
         )
+        failure_status = (
+            "in_progress" if retryable and retries_left > 0 else "failed"
+        )
         db = SessionLocal()
         try:
-            db.query(UserAccount).filter(
-                UserAccount.id == user_id,
-                func.lower(func.trim(UserAccount.email))
-                == "fakehimanshu1@gmail.com",
-                UserAccount.initial_sync_status == "in_progress",
-            ).update(
-                {
-                    UserAccount.initial_sync_status: (
-                        "in_progress" if retryable and retries_left > 0 else "failed"
-                    ),
-                    UserAccount.initial_sync_eligible: bool(
-                        retryable and retries_left > 0
-                    ),
-                    UserAccount.updated_at: func.now(),
-                },
-                synchronize_session=False,
+            updated_rows = (
+                db.query(UserAccount)
+                .filter(
+                    UserAccount.id == user_id,
+                    func.lower(func.trim(UserAccount.email))
+                    == "fakehimanshu1@gmail.com",
+                    UserAccount.initial_sync_status == "in_progress",
+                )
+                .update(
+                    {
+                        UserAccount.initial_sync_status: failure_status,
+                        UserAccount.initial_sync_eligible: bool(
+                            retryable and retries_left > 0
+                        ),
+                        UserAccount.updated_at: func.now(),
+                    },
+                    synchronize_session=False,
+                )
             )
             db.commit()
+            logger.warning(
+                "DEMO_SYNC event=worker_failure_recorded "
+                "email=fakehimanshu1@gmail.com user_id=%s job_id=%s "
+                "exception_type=%s retryable=%s retries_left=%s "
+                "status=%s matched_rows=%s",
+                user_id,
+                job_id,
+                type(error).__name__,
+                retryable,
+                retries_left,
+                failure_status,
+                updated_rows,
+            )
         except Exception:
             db.rollback()
             logger.exception(
@@ -91,6 +116,12 @@ def run_demo_lifetime_gmail_sync_job(user_id: str) -> None:
         finally:
             db.close()
         raise
+    logger.info(
+        "DEMO_SYNC event=worker_job_completed "
+        "email=fakehimanshu1@gmail.com user_id=%s job_id=%s",
+        user_id,
+        job_id,
+    )
 
 
 def run_pubsub_gmail_sync_job(

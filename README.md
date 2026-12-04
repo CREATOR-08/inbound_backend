@@ -149,6 +149,13 @@ The API acknowledges webhook deliveries according to the webhook's
 validation and enqueueing behavior. Worker execution and job retry
 handling are separate from the HTTP request lifecycle.
 
+The `fakehimanshu1@gmail.com` demo account uses a dedicated full-mailbox
+Gmail import. To trace it across the API and workers, search their logs for
+`DEMO_SYNC` and correlate events by `user_id` and `job_id`. The events cover
+demo login, job enqueue/consumption, Gmail watch and pagination, message
+batches, database persistence, and AI-tagging enqueue. Tokens and message
+contents are not logged.
+
 ## LangGraph and AI architecture
 
 The project uses LangGraph to organize AI behavior into task-specific

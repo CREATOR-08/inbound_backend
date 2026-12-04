@@ -50,6 +50,25 @@ class WorkerStartupTests(unittest.TestCase):
 
         tag_emails.assert_called_once_with("account-1", 3)
 
+    @patch("app.api.routes.emails.tag_recent_untagged_emails")
+    def test_ai_job_logs_demo_context(self, tag_emails):
+        with self.assertLogs("app.jobs.ai", level="INFO") as captured:
+            tag_recent_untagged_emails_job(
+                "account-1",
+                limit=3,
+                log_context="DEMO_SYNC",
+            )
+
+        tag_emails.assert_called_once_with("account-1", 3)
+        self.assertIn(
+            "DEMO_SYNC event=ai_tag_job_started",
+            "\n".join(captured.output),
+        )
+        self.assertIn(
+            "DEMO_SYNC event=ai_tag_job_completed",
+            "\n".join(captured.output),
+        )
+
 
 class SchedulerWorkerTests(unittest.TestCase):
     def test_default_interval_is_90_seconds(self):

@@ -148,19 +148,41 @@ def _enqueue_initial_sync(user_id: str, *, recover_stale: bool = False) -> None:
         ) from error
 
 
-def _enqueue_recent_email_tagging(user_id: str) -> None:
+def _enqueue_recent_email_tagging(
+    user_id: str,
+    *,
+    log_context: str | None = None,
+) -> bool:
+    job_options = {"log_context": log_context} if log_context else {}
     try:
-        enqueue_job(
+        job = enqueue_job(
             ai_queue,
             tag_recent_untagged_emails_job,
             user_id,
             job_id=tagging_job_id(user_id),
+            **job_options,
         )
+        if log_context:
+            logger.info(
+                "%s event=ai_tag_job_enqueued user_id=%s job_id=%s",
+                log_context,
+                user_id,
+                job.id,
+            )
+        return True
     except QueueUnavailableError:
-        logger.exception(
-            "Could not queue email tagging because Redis is unavailable for user_id=%s",
-            user_id,
-        )
+        if log_context:
+            logger.exception(
+                "%s event=ai_tag_job_enqueue_failed user_id=%s",
+                log_context,
+                user_id,
+            )
+        else:
+            logger.exception(
+                "Could not queue email tagging because Redis is unavailable for user_id=%s",
+                user_id,
+            )
+        return False
 
 
 def _initial_gmail_fetch_concurrency() -> int:
@@ -185,6 +207,7 @@ def _fetch_initial_gmail_messages(
     message_ids: list[str],
     fetch_message: Callable[[str], dict],
     concurrency_limit: int,
+    log_context: str | None = None,
 ) -> list[dict]:
     unique_message_ids = list(dict.fromkeys(message_ids))
     worker_count = min(concurrency_limit, len(unique_message_ids))
@@ -207,10 +230,19 @@ def _fetch_initial_gmail_messages(
                         failure_count += 1
                         if first_error is None:
                             first_error = exc
-                        logger.warning(
-                            "Initial Gmail message fetch failed (error_type=%s)",
-                            type(exc).__name__,
-                        )
+                        if log_context:
+                            logger.exception(
+                                "%s event=message_fetch_failed message_id=%s "
+                                "exception_type=%s",
+                                log_context,
+                                unique_message_ids[futures[future]],
+                                type(exc).__name__,
+                            )
+                        else:
+                            logger.warning(
+                                "Initial Gmail message fetch failed (error_type=%s)",
+                                type(exc).__name__,
+                            )
     finally:
         logger.info(
             "Initial Gmail message fetching finished message_count=%s "
@@ -1044,6 +1076,12 @@ def run_initial_gmail_sync(user_id: str) -> None:
 
 def sync_demo_lifetime_emails(user_id: str) -> None:
     """Import every Gmail message for the one configured demo mailbox."""
+    sync_started_at = perf_counter()
+    logger.info(
+        "DEMO_SYNC event=worker_sync_started email=%s user_id=%s",
+        DEMO_LIFETIME_EMAIL,
+        user_id,
+    )
     db = SessionLocal()
     try:
         user = (
@@ -1059,7 +1097,8 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
         )
         if user is None:
             logger.info(
-                "Skipping stale demo lifetime sync for user_id=%s",
+                "DEMO_SYNC event=worker_sync_skipped "
+                "reason=account_missing_or_not_in_progress user_id=%s",
                 user_id,
             )
             return
@@ -1072,6 +1111,20 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
             raise RuntimeError("Demo Gmail account has an invalid refresh token.")
         if token_expiry is not None and not isinstance(token_expiry, datetime):
             raise RuntimeError("Demo Gmail account has an invalid token expiry.")
+        logger.info(
+            "DEMO_SYNC event=account_loaded user_id=%s "
+            "has_access_token=%s has_refresh_token=%s has_token_expiry=%s",
+            user_id,
+            bool(access_token),
+            bool(refresh_token),
+            token_expiry is not None,
+        )
+    except Exception:
+        logger.exception(
+            "DEMO_SYNC event=account_load_failed user_id=%s",
+            user_id,
+        )
+        raise
     finally:
         db.close()
 
@@ -1083,28 +1136,64 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
         refreshed_refresh_token: str | None,
     ) -> None:
         nonlocal refresh_token
-        _persist_gmail_token_state(
-            user_id,
-            refreshed_access_token,
-            expiry,
-            refreshed_refresh_token,
-            expected_access_token=token_state["access_token"],
-        )
+        try:
+            _persist_gmail_token_state(
+                user_id,
+                refreshed_access_token,
+                expiry,
+                refreshed_refresh_token,
+                expected_access_token=token_state["access_token"],
+            )
+        except Exception:
+            logger.exception(
+                "DEMO_SYNC event=oauth_token_refresh_persist_failed "
+                "user_id=%s",
+                user_id,
+            )
+            raise
         token_state["access_token"] = refreshed_access_token
         token_state["expiry"] = expiry
         if refreshed_refresh_token and refreshed_refresh_token.strip():
             refresh_token = refreshed_refresh_token
+        logger.info(
+            "DEMO_SYNC event=oauth_token_refreshed user_id=%s "
+            "has_expiry=%s refresh_token_rotated=%s",
+            user_id,
+            expiry is not None,
+            bool(refreshed_refresh_token and refreshed_refresh_token.strip()),
+        )
 
-    watch = start_gmail_watch(
-        token_state["access_token"],
-        refresh_token,
-        token_expiry=token_state["expiry"],
-        on_token_refresh=persist_refreshed_token,
-    )
+    watch_started_at = perf_counter()
+    logger.info("DEMO_SYNC event=gmail_watch_started user_id=%s", user_id)
+    try:
+        watch = start_gmail_watch(
+            token_state["access_token"],
+            refresh_token,
+            token_expiry=token_state["expiry"],
+            on_token_refresh=persist_refreshed_token,
+        )
+    except Exception:
+        logger.exception("DEMO_SYNC event=gmail_watch_failed user_id=%s", user_id)
+        raise
     start_history_id = watch.get("historyId")
     watch_expiration = watch.get("expiration")
     if not start_history_id or not watch_expiration:
+        logger.error(
+            "DEMO_SYNC event=gmail_watch_invalid_response user_id=%s "
+            "has_history_id=%s has_expiration=%s",
+            user_id,
+            bool(start_history_id),
+            bool(watch_expiration),
+        )
         raise RuntimeError("Gmail did not return a valid demo sync history cursor.")
+    logger.info(
+        "DEMO_SYNC event=gmail_watch_completed user_id=%s "
+        "duration_ms=%.1f has_history_id=%s has_expiration=%s",
+        user_id,
+        (perf_counter() - watch_started_at) * 1000,
+        bool(start_history_id),
+        bool(watch_expiration),
+    )
 
     db = SessionLocal()
     try:
@@ -1120,37 +1209,95 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
             .first()
         )
         if user is None:
+            logger.warning(
+                "DEMO_SYNC event=history_cursor_persist_skipped user_id=%s",
+                user_id,
+            )
             return
         user.last_history_id = str(start_history_id)
         user.watch_expiration = str(watch_expiration)
         db.commit()
+        logger.info(
+            "DEMO_SYNC event=history_cursor_persisted user_id=%s",
+            user_id,
+        )
     except Exception:
         db.rollback()
+        logger.exception(
+            "DEMO_SYNC event=history_cursor_persist_failed user_id=%s",
+            user_id,
+        )
         raise
     finally:
         db.close()
 
-    listed_ids, active_token = list_message_ids(
-        access_token=token_state["access_token"],
-        query="",
-        refresh_token=refresh_token,
-        token_expiry=token_state["expiry"],
-        on_token_refresh=persist_refreshed_token,
-        include_spam_trash=True,
+    list_started_at = perf_counter()
+    logger.info(
+        "DEMO_SYNC event=gmail_message_listing_started "
+        "user_id=%s mailbox_scope=all include_spam_trash=true",
+        user_id,
     )
-    token_state["access_token"] = active_token
-    changed_ids, latest_history_id, active_token = (
-        fetch_new_message_ids_from_history(
-            access_token=active_token,
-            start_history_id=str(start_history_id),
+    try:
+        listed_ids, active_token = list_message_ids(
+            access_token=token_state["access_token"],
+            query="",
             refresh_token=refresh_token,
-            raise_on_expired=True,
             token_expiry=token_state["expiry"],
             on_token_refresh=persist_refreshed_token,
+            include_spam_trash=True,
+            log_context="DEMO_SYNC",
         )
+    except Exception:
+        logger.exception(
+            "DEMO_SYNC event=gmail_message_listing_failed user_id=%s",
+            user_id,
+        )
+        raise
+    logger.info(
+        "DEMO_SYNC event=gmail_message_listing_completed "
+        "user_id=%s message_count=%s duration_ms=%.1f",
+        user_id,
+        len(listed_ids),
+        (perf_counter() - list_started_at) * 1000,
+    )
+    token_state["access_token"] = active_token
+    history_started_at = perf_counter()
+    logger.info("DEMO_SYNC event=gmail_history_fetch_started user_id=%s", user_id)
+    try:
+        changed_ids, latest_history_id, active_token = (
+            fetch_new_message_ids_from_history(
+                access_token=active_token,
+                start_history_id=str(start_history_id),
+                refresh_token=refresh_token,
+                raise_on_expired=True,
+                token_expiry=token_state["expiry"],
+                on_token_refresh=persist_refreshed_token,
+                log_context="DEMO_SYNC",
+            )
+        )
+    except Exception:
+        logger.exception(
+            "DEMO_SYNC event=gmail_history_fetch_failed user_id=%s",
+            user_id,
+        )
+        raise
+    logger.info(
+        "DEMO_SYNC event=gmail_history_fetch_completed "
+        "user_id=%s changed_message_count=%s duration_ms=%.1f",
+        user_id,
+        len(changed_ids),
+        (perf_counter() - history_started_at) * 1000,
     )
     token_state["access_token"] = active_token
     message_ids = list(dict.fromkeys([*listed_ids, *changed_ids]))
+    logger.info(
+        "DEMO_SYNC event=message_ids_ready user_id=%s "
+        "listed_count=%s history_count=%s unique_count=%s",
+        user_id,
+        len(listed_ids),
+        len(changed_ids),
+        len(message_ids),
+    )
     fetch_token_lock = Lock()
 
     def persist_parallel_refreshed_token(
@@ -1160,18 +1307,39 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
     ) -> None:
         nonlocal refresh_token
         with fetch_token_lock:
-            if not _persist_gmail_token_state(
-                user_id,
-                refreshed_access_token,
-                expiry,
-                refreshed_refresh_token,
-                expected_access_token=token_state["access_token"],
-            ):
+            try:
+                persisted = _persist_gmail_token_state(
+                    user_id,
+                    refreshed_access_token,
+                    expiry,
+                    refreshed_refresh_token,
+                    expected_access_token=token_state["access_token"],
+                )
+            except Exception:
+                logger.exception(
+                    "DEMO_SYNC event=oauth_token_refresh_persist_failed "
+                    "user_id=%s stage=message_fetch",
+                    user_id,
+                )
+                raise
+            if not persisted:
+                logger.warning(
+                    "DEMO_SYNC event=oauth_token_refresh_persist_skipped "
+                    "user_id=%s stage=message_fetch",
+                    user_id,
+                )
                 return
             token_state["access_token"] = refreshed_access_token
             token_state["expiry"] = expiry
             if refreshed_refresh_token and refreshed_refresh_token.strip():
                 refresh_token = refreshed_refresh_token
+            logger.info(
+                "DEMO_SYNC event=oauth_token_refreshed user_id=%s "
+                "stage=message_fetch has_expiry=%s refresh_token_rotated=%s",
+                user_id,
+                expiry is not None,
+                bool(refreshed_refresh_token and refreshed_refresh_token.strip()),
+            )
 
     def fetch_message(message_id: str) -> dict:
         with fetch_token_lock:
@@ -1192,7 +1360,18 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
         batch_ids = message_ids[
             batch_start : batch_start + DEMO_EMAIL_FETCH_BATCH_SIZE
         ]
+        batch_number = batch_start // DEMO_EMAIL_FETCH_BATCH_SIZE + 1
+        batch_started_at = perf_counter()
+        logger.info(
+            "DEMO_SYNC event=message_batch_started user_id=%s "
+            "batch=%s batch_size=%s total_message_count=%s",
+            user_id,
+            batch_number,
+            len(batch_ids),
+            len(message_ids),
+        )
         existing_db = SessionLocal()
+        existing_lookup_started_at = perf_counter()
         try:
             existing_email_ids = {
                 row[0]
@@ -1203,6 +1382,14 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
                 )
                 .all()
             }
+        except Exception:
+            logger.exception(
+                "DEMO_SYNC event=existing_message_lookup_failed "
+                "user_id=%s batch=%s",
+                user_id,
+                batch_number,
+            )
+            raise
         finally:
             existing_db.close()
 
@@ -1211,13 +1398,54 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
             for message_id in batch_ids
             if message_id not in existing_email_ids
         ]
+        logger.info(
+            "DEMO_SYNC event=existing_message_lookup_completed "
+            "user_id=%s batch=%s existing_count=%s missing_count=%s "
+            "duration_ms=%.1f",
+            user_id,
+            batch_number,
+            len(existing_email_ids),
+            len(missing_ids),
+            (perf_counter() - existing_lookup_started_at) * 1000,
+        )
         if not missing_ids:
+            logger.info(
+                "DEMO_SYNC event=message_batch_skipped "
+                "user_id=%s batch=%s reason=already_persisted",
+                user_id,
+                batch_number,
+            )
             continue
 
-        fetched_emails = _fetch_initial_gmail_messages(
-            missing_ids,
-            fetch_message,
-            _initial_gmail_fetch_concurrency(),
+        logger.info(
+            "DEMO_SYNC event=message_batch_fetch_started "
+            "user_id=%s batch=%s missing_count=%s",
+            user_id,
+            batch_number,
+            len(missing_ids),
+        )
+        try:
+            fetched_emails = _fetch_initial_gmail_messages(
+                missing_ids,
+                fetch_message,
+                _initial_gmail_fetch_concurrency(),
+                log_context="DEMO_SYNC",
+            )
+        except Exception:
+            logger.exception(
+                "DEMO_SYNC event=message_batch_fetch_failed "
+                "user_id=%s batch=%s missing_count=%s",
+                user_id,
+                batch_number,
+                len(missing_ids),
+            )
+            raise
+        logger.info(
+            "DEMO_SYNC event=message_batch_fetch_completed "
+            "user_id=%s batch=%s fetched_count=%s",
+            user_id,
+            batch_number,
+            len(fetched_emails),
         )
         db = SessionLocal()
         try:
@@ -1233,20 +1461,43 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
                 .first()
             )
             if user is None:
+                logger.warning(
+                    "DEMO_SYNC event=message_batch_persist_skipped "
+                    "user_id=%s batch=%s reason=account_not_in_progress",
+                    user_id,
+                    batch_number,
+                )
                 return
-            imported_count += _store_initial_emails(db, user, fetched_emails)
+            batch_imported_count = _store_initial_emails(
+                db,
+                user,
+                fetched_emails,
+            )
             db.commit()
+            imported_count += batch_imported_count
         except Exception:
             db.rollback()
+            logger.exception(
+                "DEMO_SYNC event=message_batch_persist_failed "
+                "user_id=%s batch=%s fetched_count=%s",
+                user_id,
+                batch_number,
+                len(fetched_emails),
+            )
             raise
         finally:
             db.close()
 
         logger.info(
-            "Demo lifetime Gmail sync progress user_id=%s processed=%s total=%s",
+            "DEMO_SYNC event=message_batch_persisted "
+            "user_id=%s batch=%s imported_count=%s processed=%s "
+            "total_message_count=%s duration_ms=%.1f",
             user_id,
+            batch_number,
+            batch_imported_count,
             min(batch_start + len(batch_ids), len(message_ids)),
             len(message_ids),
+            (perf_counter() - batch_started_at) * 1000,
         )
 
     db = SessionLocal()
@@ -1273,19 +1524,33 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
         user.initial_sync_status = "completed"
         user.initial_sync_eligible = False
         db.commit()
+        logger.info(
+            "DEMO_SYNC event=sync_state_completed user_id=%s "
+            "total_message_count=%s imported_count=%s",
+            user_id,
+            len(message_ids),
+            imported_count,
+        )
     except Exception:
         db.rollback()
+        logger.exception(
+            "DEMO_SYNC event=sync_state_completion_failed user_id=%s",
+            user_id,
+        )
         raise
     finally:
         db.close()
 
     logger.info(
-        "Demo lifetime Gmail sync completed user_id=%s imported=%s skipped=%s",
+        "DEMO_SYNC event=worker_sync_completed email=%s user_id=%s "
+        "imported_count=%s skipped_count=%s duration_ms=%.1f",
+        DEMO_LIFETIME_EMAIL,
         user_id,
         imported_count,
         len(message_ids) - imported_count,
+        (perf_counter() - sync_started_at) * 1000,
     )
-    _enqueue_recent_email_tagging(user_id)
+    _enqueue_recent_email_tagging(user_id, log_context="DEMO_SYNC")
 
 
 @router.post(
@@ -1310,6 +1575,13 @@ def sync_initial_emails(
         db.commit()
 
         if _is_demo_lifetime_account(user.email):
+            logger.info(
+                "DEMO_SYNC event=sync_endpoint_demo_branch "
+                "email=%s user_id=%s status=%s",
+                user.email,
+                user.id,
+                user.initial_sync_status,
+            )
             return _start_demo_lifetime_sync(db, user, response)
 
         current_status = getattr(user, "initial_sync_status", None)
@@ -1576,7 +1848,7 @@ def _prepare_demo_full_mailbox_backfill(db: Session, user: UserAccount) -> bool:
     db.commit()
     db.refresh(user)
     logger.info(
-        "Scheduling full mailbox backfill for demo account user_id=%s",
+        "DEMO_SYNC event=full_mailbox_backfill_scheduled user_id=%s",
         user.id,
     )
     return True
@@ -1607,37 +1879,75 @@ def _start_demo_lifetime_sync(
 ) -> InitialSyncResponse:
     status = user.initial_sync_status or "not_started"
     if status in ("not_started", "failed"):
-        claimed = (
-            db.query(UserAccount)
-            .filter(
-                UserAccount.id == user.id,
-                func.lower(func.trim(UserAccount.email)) == DEMO_LIFETIME_EMAIL,
-                UserAccount.initial_sync_status == status,
+        try:
+            claimed = (
+                db.query(UserAccount)
+                .filter(
+                    UserAccount.id == user.id,
+                    func.lower(func.trim(UserAccount.email))
+                    == DEMO_LIFETIME_EMAIL,
+                    UserAccount.initial_sync_status == status,
+                )
+                .update(
+                    {
+                        UserAccount.initial_sync_status: "in_progress",
+                        UserAccount.initial_sync_eligible: True,
+                        UserAccount.initial_sync_completed_at: None,
+                        UserAccount.updated_at: func.now(),
+                    },
+                    synchronize_session=False,
+                )
             )
-            .update(
-                {
-                    UserAccount.initial_sync_status: "in_progress",
-                    UserAccount.initial_sync_eligible: True,
-                    UserAccount.initial_sync_completed_at: None,
-                    UserAccount.updated_at: func.now(),
-                },
-                synchronize_session=False,
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "DEMO_SYNC event=sync_claim_failed user_id=%s previous_status=%s",
+                user.id,
+                status,
             )
+            raise
+        logger.info(
+            "DEMO_SYNC event=sync_claim_attempted user_id=%s previous_status=%s "
+            "claimed=%s",
+            user.id,
+            status,
+            bool(claimed),
         )
-        db.commit()
         if claimed:
             user.initial_sync_status = "in_progress"
             user.initial_sync_eligible = True
             user_id = user.id
             db.close()
             try:
-                enqueue_job(
+                job_id = demo_lifetime_sync_job_id(user_id)
+                logger.info(
+                    "DEMO_SYNC event=gmail_job_enqueue_started "
+                    "email=%s user_id=%s job_id=%s",
+                    DEMO_LIFETIME_EMAIL,
+                    user_id,
+                    job_id,
+                )
+                job = enqueue_job(
                     gmail_queue,
                     run_demo_lifetime_gmail_sync_job,
                     user_id,
-                    job_id=demo_lifetime_sync_job_id(user_id),
+                    job_id=job_id,
+                )
+                logger.info(
+                    "DEMO_SYNC event=gmail_job_enqueued "
+                    "email=%s user_id=%s job_id=%s",
+                    DEMO_LIFETIME_EMAIL,
+                    user_id,
+                    job.id,
                 )
             except QueueUnavailableError as error:
+                logger.exception(
+                    "DEMO_SYNC event=gmail_job_enqueue_failed "
+                    "email=%s user_id=%s",
+                    DEMO_LIFETIME_EMAIL,
+                    user_id,
+                )
                 reset_db = SessionLocal()
                 try:
                     reset_db.query(UserAccount).filter(
@@ -1675,6 +1985,13 @@ def _start_demo_lifetime_sync(
             return _demo_lifetime_sync_response("in_progress", user)
         db.refresh(user)
         status = user.initial_sync_status or "not_started"
+    else:
+        logger.info(
+            "DEMO_SYNC event=sync_not_queued email=%s user_id=%s status=%s",
+            DEMO_LIFETIME_EMAIL,
+            user.id,
+            status,
+        )
 
     return _demo_lifetime_sync_response(status, user)
 
@@ -1694,15 +2011,31 @@ def get_initial_sync_status(
         skip_cached_token_persistence=True,
     )
     if _is_demo_lifetime_account(user.email):
-        _prepare_demo_full_mailbox_backfill(db, user)
-        raw_status = user.initial_sync_status or "not_started"
-        is_complete = raw_status == "completed"
-        status = "running" if raw_status == "in_progress" else raw_status
-        stored_email_count = (
-            db.query(func.count(Email.id))
-            .filter(Email.user_id == user.id)
-            .scalar()
-            or 0
+        try:
+            _prepare_demo_full_mailbox_backfill(db, user)
+            raw_status = user.initial_sync_status or "not_started"
+            is_complete = raw_status == "completed"
+            status = "running" if raw_status == "in_progress" else raw_status
+            stored_email_count = (
+                db.query(func.count(Email.id))
+                .filter(Email.user_id == user.id)
+                .scalar()
+                or 0
+            )
+        except Exception:
+            logger.exception(
+                "DEMO_SYNC event=status_read_failed user_id=%s",
+                user.id,
+            )
+            raise
+        logger.info(
+            "DEMO_SYNC event=status_read email=%s user_id=%s "
+            "status=%s stored_email_count=%s incremental_status=%s",
+            user.email,
+            user.id,
+            status,
+            stored_email_count,
+            user.incremental_sync_status,
         )
         return InitialSyncStatusResponse(
             status=status,
@@ -2486,7 +2819,24 @@ def get_emails(
     if filter_read is not None:
         query = query.filter(Email.is_read == filter_read)
 
-    emails = query.order_by(Email.created_at.desc()).all()
+    is_demo_account = _is_demo_lifetime_account(user.email)
+    try:
+        emails = query.order_by(Email.created_at.desc()).all()
+    except Exception:
+        if is_demo_account:
+            logger.exception(
+                "DEMO_SYNC event=email_list_read_failed user_id=%s",
+                user.id,
+            )
+        raise
+    if is_demo_account:
+        logger.info(
+            "DEMO_SYNC event=email_list_read email=%s user_id=%s "
+            "email_count=%s",
+            user.email,
+            user.id,
+            len(emails),
+        )
     response = []
 
     for e in emails:

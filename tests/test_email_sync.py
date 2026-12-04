@@ -215,7 +215,10 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
                 return_value=[{"id": "message-1"}, {"id": "seeded-message"}, {"id": "message-2"}],
             ) as fetch_messages,
             patch.object(emails, "_store_initial_emails", return_value=2) as store,
-            patch.object(emails, "_enqueue_recent_email_tagging"),
+            patch.object(
+                emails,
+                "_enqueue_recent_email_tagging",
+            ) as enqueue_tagging,
         ):
             emails.sync_demo_lifetime_emails(user.id)
 
@@ -232,6 +235,10 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         self.assertEqual(user.initial_sync_status, "completed")
         self.assertEqual(user.last_history_id, "103")
         self.assertFalse(user.initial_sync_eligible)
+        enqueue_tagging.assert_called_once_with(
+            user.id,
+            log_context="DEMO_SYNC",
+        )
 
     def test_demo_lifetime_sync_fetches_and_commits_resumable_batches(self):
         user = _sync_user(status="in_progress")
@@ -271,7 +278,9 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
             patch.object(
                 emails,
                 "_fetch_initial_gmail_messages",
-                side_effect=lambda ids, *_: [{"id": message_id} for message_id in ids],
+                side_effect=lambda ids, *_, **__: [
+                    {"id": message_id} for message_id in ids
+                ],
             ) as fetch_messages,
             patch.object(emails, "_store_initial_emails", return_value=1) as store,
             patch.object(emails, "_enqueue_recent_email_tagging"),
