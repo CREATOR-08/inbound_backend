@@ -208,12 +208,14 @@ def _fetch_initial_gmail_messages(
     fetch_message: Callable[[str], dict],
     concurrency_limit: int,
     log_context: str | None = None,
+    skip_not_found: bool = False,
 ) -> list[dict]:
     unique_message_ids = list(dict.fromkeys(message_ids))
     worker_count = min(concurrency_limit, len(unique_message_ids))
     started_at = perf_counter()
     fetched_by_index: dict[int, dict] = {}
     failure_count = 0
+    missing_count = 0
     first_error: Exception | None = None
 
     try:
@@ -227,6 +229,20 @@ def _fetch_initial_gmail_messages(
                     try:
                         fetched_by_index[futures[future]] = future.result()
                     except Exception as exc:
+                        status = getattr(getattr(exc, "resp", None), "status", None)
+                        if (
+                            skip_not_found
+                            and isinstance(exc, HttpError)
+                            and status == 404
+                        ):
+                            missing_count += 1
+                            logger.warning(
+                                "%s event=message_fetch_skipped message_id=%s "
+                                "reason=not_found",
+                                log_context or "GMAIL_SYNC",
+                                unique_message_ids[futures[future]],
+                            )
+                            continue
                         failure_count += 1
                         if first_error is None:
                             first_error = exc
@@ -247,17 +263,22 @@ def _fetch_initial_gmail_messages(
         logger.info(
             "Initial Gmail message fetching finished message_count=%s "
             "concurrency_limit=%s active_workers=%s duration_ms=%.1f "
-            "failure_count=%s",
+            "failure_count=%s missing_count=%s",
             len(unique_message_ids),
             concurrency_limit,
             worker_count,
             (perf_counter() - started_at) * 1000,
             failure_count,
+            missing_count,
         )
 
     if first_error is not None:
         raise first_error
-    return [fetched_by_index[index] for index in range(len(unique_message_ids))]
+    return [
+        fetched_by_index[index]
+        for index in range(len(unique_message_ids))
+        if index in fetched_by_index
+    ]
 
 
 def _watch_is_active(expiration: str | None) -> bool:
@@ -1430,6 +1451,7 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
                 fetch_message,
                 _initial_gmail_fetch_concurrency(),
                 log_context="DEMO_SYNC",
+                skip_not_found=True,
             )
         except Exception:
             logger.exception(
@@ -1468,10 +1490,10 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
                     batch_number,
                 )
                 return
-            batch_imported_count = _store_initial_emails(
-                db,
-                user,
-                fetched_emails,
+            batch_imported_count = (
+                _store_initial_emails(db, user, fetched_emails)
+                if fetched_emails
+                else 0
             )
             db.commit()
             imported_count += batch_imported_count

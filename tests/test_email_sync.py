@@ -11,6 +11,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 from fastapi import BackgroundTasks, HTTPException, Response
 from fastapi.testclient import TestClient
+from googleapiclient.errors import HttpError
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -292,10 +293,33 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
             [call.args[0] for call in fetch_messages.call_args_list],
             [["message-2"], ["message-3"]],
         )
+        self.assertTrue(fetch_messages.call_args.kwargs["skip_not_found"])
         self.assertEqual(store.call_count, 2)
         self.assertEqual(databases[3].commit.call_count, 1)
         self.assertEqual(databases[5].commit.call_count, 1)
         self.assertEqual(user.initial_sync_status, "completed")
+
+    def test_demo_fetch_skips_messages_deleted_after_listing(self):
+        def fetch_message(message_id):
+            if message_id == "deleted":
+                raise HttpError(
+                    SimpleNamespace(status=404, reason="Not Found"),
+                    b"message not found",
+                )
+            return {"id": message_id}
+
+        fetched = emails._fetch_initial_gmail_messages(
+            ["first", "deleted", "last"],
+            fetch_message,
+            concurrency_limit=1,
+            log_context="DEMO_SYNC",
+            skip_not_found=True,
+        )
+
+        self.assertEqual(
+            [message["id"] for message in fetched],
+            ["first", "last"],
+        )
 
     def test_failed_demo_sync_can_be_queued_again(self):
         user = _sync_user(status="failed")
