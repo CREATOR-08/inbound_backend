@@ -93,6 +93,7 @@ action_router = APIRouter()
 INITIAL_SYNC_RECOVERY_TIMEOUT_SECONDS = 300
 DEFAULT_INITIAL_GMAIL_FETCH_CONCURRENCY = 5
 INITIAL_GMAIL_MESSAGE_FETCH_RETRIES = 2
+DEMO_EMAIL_FETCH_BATCH_SIZE = 100
 DEMO_LIFETIME_EMAIL = "fakehimanshu1@gmail.com"
 
 
@@ -1186,11 +1187,68 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
             num_retries=INITIAL_GMAIL_MESSAGE_FETCH_RETRIES,
         )
 
-    fetched_emails = _fetch_initial_gmail_messages(
-        message_ids,
-        fetch_message,
-        _initial_gmail_fetch_concurrency(),
-    )
+    imported_count = 0
+    for batch_start in range(0, len(message_ids), DEMO_EMAIL_FETCH_BATCH_SIZE):
+        batch_ids = message_ids[
+            batch_start : batch_start + DEMO_EMAIL_FETCH_BATCH_SIZE
+        ]
+        existing_db = SessionLocal()
+        try:
+            existing_email_ids = {
+                row[0]
+                for row in existing_db.query(Email.id)
+                .filter(
+                    Email.user_id == user_id,
+                    Email.id.in_(batch_ids),
+                )
+                .all()
+            }
+        finally:
+            existing_db.close()
+
+        missing_ids = [
+            message_id
+            for message_id in batch_ids
+            if message_id not in existing_email_ids
+        ]
+        if not missing_ids:
+            continue
+
+        fetched_emails = _fetch_initial_gmail_messages(
+            missing_ids,
+            fetch_message,
+            _initial_gmail_fetch_concurrency(),
+        )
+        db = SessionLocal()
+        try:
+            user = (
+                db.query(UserAccount)
+                .filter(
+                    UserAccount.id == user_id,
+                    func.lower(func.trim(UserAccount.email))
+                    == DEMO_LIFETIME_EMAIL,
+                    UserAccount.initial_sync_status == "in_progress",
+                )
+                .with_for_update()
+                .first()
+            )
+            if user is None:
+                return
+            imported_count += _store_initial_emails(db, user, fetched_emails)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+        logger.info(
+            "Demo lifetime Gmail sync progress user_id=%s processed=%s total=%s",
+            user_id,
+            min(batch_start + len(batch_ids), len(message_ids)),
+            len(message_ids),
+        )
+
     db = SessionLocal()
     try:
         user = (
@@ -1206,7 +1264,6 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
         )
         if user is None:
             return
-        imported_count = _store_initial_emails(db, user, fetched_emails)
         user.last_history_id = (
             _latest_history_id(str(start_history_id), latest_history_id)
             or str(start_history_id)
@@ -1549,18 +1606,19 @@ def _start_demo_lifetime_sync(
     response: Response,
 ) -> InitialSyncResponse:
     status = user.initial_sync_status or "not_started"
-    if status == "not_started":
+    if status in ("not_started", "failed"):
         claimed = (
             db.query(UserAccount)
             .filter(
                 UserAccount.id == user.id,
                 func.lower(func.trim(UserAccount.email)) == DEMO_LIFETIME_EMAIL,
-                UserAccount.initial_sync_status == "not_started",
+                UserAccount.initial_sync_status == status,
             )
             .update(
                 {
                     UserAccount.initial_sync_status: "in_progress",
                     UserAccount.initial_sync_eligible: True,
+                    UserAccount.initial_sync_completed_at: None,
                     UserAccount.updated_at: func.now(),
                 },
                 synchronize_session=False,

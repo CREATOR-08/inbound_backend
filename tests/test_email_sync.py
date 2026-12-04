@@ -186,11 +186,11 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
     def test_demo_lifetime_sync_lists_unfiltered_messages_and_persists_cursor(self):
         user = _sync_user(status="in_progress")
         user.email = emails.DEMO_LIFETIME_EMAIL
-        databases = [MagicMock(), MagicMock(), MagicMock()]
-        for database in databases:
+        databases = [MagicMock() for _ in range(5)]
+        for database in (databases[0], databases[1], databases[3], databases[4]):
             database.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = user
+        databases[2].query.return_value.filter.return_value.all.return_value = []
         listed = ["message-1", "seeded-message", "message-1"]
-        databases[2].query.return_value.filter.return_value.with_for_update.return_value.first.return_value = user
 
         with (
             patch.object(emails, "SessionLocal", side_effect=databases),
@@ -232,6 +232,91 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         self.assertEqual(user.initial_sync_status, "completed")
         self.assertEqual(user.last_history_id, "103")
         self.assertFalse(user.initial_sync_eligible)
+
+    def test_demo_lifetime_sync_fetches_and_commits_resumable_batches(self):
+        user = _sync_user(status="in_progress")
+        user.email = emails.DEMO_LIFETIME_EMAIL
+        databases = [MagicMock() for _ in range(7)]
+        for database in (
+            databases[0],
+            databases[1],
+            databases[3],
+            databases[5],
+            databases[6],
+        ):
+            database.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = user
+        databases[2].query.return_value.filter.return_value.all.return_value = [
+            ("message-1",)
+        ]
+        databases[4].query.return_value.filter.return_value.all.return_value = []
+        listed = ["message-1", "message-2", "message-3"]
+
+        with (
+            patch.object(emails, "SessionLocal", side_effect=databases),
+            patch.object(
+                emails,
+                "start_gmail_watch",
+                return_value={"historyId": "100", "expiration": "200"},
+            ),
+            patch.object(
+                emails,
+                "list_message_ids",
+                return_value=(listed, "active-token"),
+            ),
+            patch.object(
+                emails,
+                "fetch_new_message_ids_from_history",
+                return_value=([], "103", "active-token"),
+            ),
+            patch.object(
+                emails,
+                "_fetch_initial_gmail_messages",
+                side_effect=lambda ids, *_: [{"id": message_id} for message_id in ids],
+            ) as fetch_messages,
+            patch.object(emails, "_store_initial_emails", return_value=1) as store,
+            patch.object(emails, "_enqueue_recent_email_tagging"),
+            patch.object(emails, "DEMO_EMAIL_FETCH_BATCH_SIZE", 2),
+        ):
+            emails.sync_demo_lifetime_emails(user.id)
+
+        self.assertEqual(
+            [call.args[0] for call in fetch_messages.call_args_list],
+            [["message-2"], ["message-3"]],
+        )
+        self.assertEqual(store.call_count, 2)
+        self.assertEqual(databases[3].commit.call_count, 1)
+        self.assertEqual(databases[5].commit.call_count, 1)
+        self.assertEqual(user.initial_sync_status, "completed")
+
+    def test_failed_demo_sync_can_be_queued_again(self):
+        user = _sync_user(status="failed")
+        user.email = emails.DEMO_LIFETIME_EMAIL
+        user.initial_sync_eligible = False
+        db = MagicMock()
+        db.query.return_value.filter.return_value.update.return_value = 1
+        response = Response()
+
+        with (
+            patch.object(emails, "enqueue_job") as enqueue,
+            patch.object(
+                emails,
+                "demo_lifetime_sync_job_id",
+                return_value="demo-lifetime-job",
+            ),
+        ):
+            result = emails._start_demo_lifetime_sync(db, user, response)
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(result.status, "running")
+        self.assertEqual(user.initial_sync_status, "in_progress")
+        self.assertTrue(user.initial_sync_eligible)
+        self.assertIsNone(user.initial_sync_completed_at)
+        enqueue.assert_called_once_with(
+            emails.gmail_queue,
+            emails.run_demo_lifetime_gmail_sync_job,
+            user.id,
+            job_id="demo-lifetime-job",
+        )
 
     def test_completed_demo_account_with_only_recent_mail_is_queued_for_backfill(self):
         user = _sync_user(
