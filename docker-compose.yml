@@ -1,0 +1,26 @@
+services:
+  gmail-worker:
+    build: .
+    image: inbound-worker:latest
+    command: python -m app.worker.gmail
+    env_file: .env
+    network_mode: host
+    restart: unless-stopped
+
+  ai-worker:
+    image: inbound-worker:latest
+    depends_on:
+      - gmail-worker
+    command: python -m app.worker.ai
+    env_file: .env
+    network_mode: host
+    restart: unless-stopped
+
+  rq-scheduler:
+    image: inbound-worker:latest
+    depends_on:
+      - gmail-worker
+    command: python -m app.worker.scheduler
+    env_file: .env
+    network_mode: host
+    restart: unless-stopped
