@@ -94,6 +94,7 @@ INITIAL_SYNC_RECOVERY_TIMEOUT_SECONDS = 300
 DEFAULT_INITIAL_GMAIL_FETCH_CONCURRENCY = 5
 INITIAL_GMAIL_MESSAGE_FETCH_RETRIES = 2
 DEMO_EMAIL_FETCH_BATCH_SIZE = 100
+DEMO_GMAIL_FETCH_MAX_WORKERS = 5
 DEMO_LIFETIME_EMAIL = "fakehimanshu1@gmail.com"
 
 
@@ -1255,17 +1256,17 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
     list_started_at = perf_counter()
     logger.info(
         "DEMO_SYNC event=gmail_message_listing_started "
-        "user_id=%s mailbox_scope=all include_spam_trash=true",
+        "user_id=%s mailbox_scope=all_non_spam_trash",
         user_id,
     )
     try:
         listed_ids, active_token = list_message_ids(
             access_token=token_state["access_token"],
-            query="",
+            query="-in:trash -in:spam",
             refresh_token=refresh_token,
             token_expiry=token_state["expiry"],
             on_token_refresh=persist_refreshed_token,
-            include_spam_trash=True,
+            include_spam_trash=False,
             log_context="DEMO_SYNC",
         )
     except Exception:
@@ -1449,7 +1450,10 @@ def sync_demo_lifetime_emails(user_id: str) -> None:
             fetched_emails = _fetch_initial_gmail_messages(
                 missing_ids,
                 fetch_message,
-                _initial_gmail_fetch_concurrency(),
+                min(
+                    DEMO_GMAIL_FETCH_MAX_WORKERS,
+                    _initial_gmail_fetch_concurrency(),
+                ),
                 log_context="DEMO_SYNC",
                 skip_not_found=True,
             )

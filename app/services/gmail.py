@@ -3,12 +3,13 @@ import binascii
 import html
 import logging
 import os
+import random
 import re
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google.auth.exceptions import RefreshError
@@ -27,6 +28,7 @@ GMAIL_PUBSUB_TOPIC = os.getenv(
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 GMAIL_TOKEN_URI = "https://oauth2.googleapis.com/token"
+GMAIL_RATE_LIMIT_RETRY_DELAYS_SECONDS = (2, 4, 8, 16, 32)
 
 
 class GmailReauthorizationRequired(Exception):
@@ -542,6 +544,17 @@ def list_message_ids(
     return list(dict.fromkeys(message_ids)), active_token
 
 
+def _is_gmail_rate_limit_error(error: HttpError) -> bool:
+    status = getattr(getattr(error, "resp", None), "status", None)
+    if status not in (403, 429):
+        return False
+    details = f"{error.error_details} {error.reason}"
+    return any(
+        reason in details
+        for reason in ("rateLimitExceeded", "userRateLimitExceeded")
+    )
+
+
 def fetch_single_email(
     access_token: str,
     message_id: str,
@@ -560,11 +573,32 @@ def fetch_single_email(
             .messages()
             .get(userId="me", id=message_id, format="full")
         )
-        message = (
-            request.execute(num_retries=num_retries)
-            if num_retries
-            else request.execute()
-        )
+        for attempt in range(len(GMAIL_RATE_LIMIT_RETRY_DELAYS_SECONDS) + 1):
+            try:
+                message = (
+                    request.execute(num_retries=num_retries)
+                    if num_retries
+                    else request.execute()
+                )
+                break
+            except HttpError as exc:
+                if (
+                    not _is_gmail_rate_limit_error(exc)
+                    or attempt == len(GMAIL_RATE_LIMIT_RETRY_DELAYS_SECONDS)
+                ):
+                    raise
+                base_delay = GMAIL_RATE_LIMIT_RETRY_DELAYS_SECONDS[attempt]
+                retry_delay = base_delay + random.uniform(0, base_delay * 0.1)
+                logger.warning(
+                    "Gmail API rate limit while fetching message_id=%s "
+                    "http_status=%s retry=%s/%s delay_seconds=%.2f",
+                    message_id,
+                    getattr(getattr(exc, "resp", None), "status", None),
+                    attempt + 1,
+                    len(GMAIL_RATE_LIMIT_RETRY_DELAYS_SECONDS),
+                    retry_delay,
+                )
+                sleep(retry_delay)
     except HttpError as exc:
         _invalidate_profile_cache_after_google_error(
             exc, access_token, active_token

@@ -184,7 +184,7 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         self.assertEqual(user.initial_sync_status, "in_progress")
         self.assertFalse(emails._is_demo_lifetime_account("other@example.com"))
 
-    def test_demo_lifetime_sync_lists_unfiltered_messages_and_persists_cursor(self):
+    def test_demo_lifetime_sync_excludes_spam_and_trash(self):
         user = _sync_user(status="in_progress")
         user.email = emails.DEMO_LIFETIME_EMAIL
         databases = [MagicMock() for _ in range(5)]
@@ -223,7 +223,11 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         ):
             emails.sync_demo_lifetime_emails(user.id)
 
-        self.assertEqual(list_messages.call_args.kwargs["query"], "")
+        self.assertEqual(
+            list_messages.call_args.kwargs["query"],
+            "-in:trash -in:spam",
+        )
+        self.assertFalse(list_messages.call_args.kwargs["include_spam_trash"])
         self.assertEqual(
             fetch_messages.call_args.args[0],
             ["message-1", "seeded-message", "message-2"],
@@ -285,6 +289,11 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
             ) as fetch_messages,
             patch.object(emails, "_store_initial_emails", return_value=1) as store,
             patch.object(emails, "_enqueue_recent_email_tagging"),
+            patch.object(
+                emails,
+                "_initial_gmail_fetch_concurrency",
+                return_value=12,
+            ),
             patch.object(emails, "DEMO_EMAIL_FETCH_BATCH_SIZE", 2),
         ):
             emails.sync_demo_lifetime_emails(user.id)
@@ -292,6 +301,9 @@ class InitialEmailSyncEndpointTests(unittest.TestCase):
         self.assertEqual(
             [call.args[0] for call in fetch_messages.call_args_list],
             [["message-2"], ["message-3"]],
+        )
+        self.assertTrue(
+            all(call.args[2] == 5 for call in fetch_messages.call_args_list)
         )
         self.assertTrue(fetch_messages.call_args.kwargs["skip_not_found"])
         self.assertEqual(store.call_count, 2)

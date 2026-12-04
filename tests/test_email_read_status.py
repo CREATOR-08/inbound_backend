@@ -1,7 +1,8 @@
+import json
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -151,6 +152,96 @@ class EmailReadStatusTests(unittest.TestCase):
         mock_service.users.return_value.messages.return_value.get.return_value.execute.assert_called_once_with(
             num_retries=2
         )
+
+    def test_fetch_single_email_retries_gmail_rate_limit_errors_with_backoff(self):
+        message = {
+            "id": "message-1",
+            "labelIds": ["INBOX"],
+            "payload": {"headers": [], "body": {"data": ""}},
+            "snippet": "Snippet",
+        }
+
+        def rate_limit_error(status, reason):
+            return HttpError(
+                SimpleNamespace(
+                    status=status,
+                    reason="Too Many Requests" if status == 429 else "Forbidden",
+                ),
+                json.dumps(
+                    {
+                        "error": {
+                            "message": "Quota exceeded",
+                            "errors": [{"reason": reason}],
+                        }
+                    }
+                ).encode(),
+            )
+
+        mock_service = MagicMock()
+        message_request = mock_service.users().messages().get.return_value
+        execute = message_request.execute
+        execute.side_effect = [
+            rate_limit_error(403, "userRateLimitExceeded"),
+            rate_limit_error(429, "rateLimitExceeded"),
+            rate_limit_error(403, "rateLimitExceeded"),
+            rate_limit_error(429, "userRateLimitExceeded"),
+            rate_limit_error(403, "userRateLimitExceeded"),
+            message,
+        ]
+
+        with (
+            patch(
+                "app.services.gmail.get_gmail_service_from_token",
+                return_value=(mock_service, "token"),
+            ),
+            patch("app.services.gmail.sleep") as wait,
+            patch("app.services.gmail.random.uniform", return_value=0),
+        ):
+            result = fetch_single_email(
+                "token",
+                "message-1",
+                num_retries=2,
+            )
+
+        self.assertEqual(result["id"], "message-1")
+        self.assertEqual(execute.call_count, 6)
+        self.assertEqual(
+            wait.call_args_list,
+            [call(delay) for delay in (2, 4, 8, 16, 32)],
+        )
+        self.assertTrue(
+            all(call.kwargs == {"num_retries": 2} for call in execute.call_args_list)
+        )
+
+    def test_fetch_single_email_does_not_retry_other_403_errors(self):
+        error = HttpError(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            json.dumps(
+                {
+                    "error": {
+                        "message": "Permission denied",
+                        "errors": [{"reason": "forbidden"}],
+                    }
+                }
+            ).encode(),
+        )
+        mock_service = MagicMock()
+        message_request = mock_service.users().messages().get.return_value
+        execute = message_request.execute
+        execute.side_effect = error
+
+        with (
+            patch(
+                "app.services.gmail.get_gmail_service_from_token",
+                return_value=(mock_service, "token"),
+            ),
+            patch("app.services.gmail.sleep") as wait,
+            self.assertRaises(HttpError),
+        ):
+            fetch_single_email("token", "message-1", num_retries=2)
+
+        execute.assert_called_once_with(num_retries=2)
+        wait.assert_not_called()
 
     def test_update_gmail_message_read_status_calls_modify(self):
         mock_service = MagicMock()
