@@ -3,11 +3,16 @@ import os
 import uuid
 from time import perf_counter
 import sentry_sdk
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sentry_sdk.integrations.logging import LoggingIntegration
 from app.api.router import api_router
 from app.api.routes.google_auth import demo_router
+from app.core.redis import redis_connection
+from app.db.database import engine
 from app.db.database import (
     reset_database_request_context,
     set_database_request_context,
@@ -109,6 +114,34 @@ app.include_router(demo_router, prefix="/api")
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/warmup")
+def warm_services():
+    services = {}
+
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        services["database"] = "ready"
+    except SQLAlchemyError:
+        logger.exception("Service warm-up failed for database")
+        services["database"] = "unavailable"
+
+    try:
+        redis_connection.ping()
+        services["redis"] = "ready"
+    except RedisError:
+        logger.exception("Service warm-up failed for Redis")
+        services["redis"] = "unavailable"
+
+    if "unavailable" in services.values():
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "unavailable", "services": services},
+        )
+
+    return {"status": "ok", "services": services}
 
 
 @app.get("/sentry-debug")

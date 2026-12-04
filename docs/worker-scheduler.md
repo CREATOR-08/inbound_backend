@@ -14,6 +14,13 @@ jobs once per scheduler interval, a retry may be promoted up to approximately
 Choose a shorter interval if tighter retry timing is required; that increases
 idle Redis command usage.
 
+When the website is opened, the frontend requests the backend's `/warmup`
+endpoint. It runs `SELECT 1` against the database and pings Redis, warming the
+Render backend, Neon database, and Upstash queue connection before a user starts
+an operation. It does not enqueue a job or start a worker. The Gmail, AI, and
+scheduler workers are Vercel daemons configured to run continuously; they
+consume jobs from Redis independently of a website visit.
+
 Vercel is configured for one scheduler instance in the `bom1` region. RQ's
 per-queue Redis locks prevent a second scheduler with a different process
 identity from managing the same queue concurrently. Graceful shutdown releases
