@@ -830,3 +830,45 @@ def send_email_reply(
         )
         raise
     return sent["id"]
+
+
+def send_email_forward(
+    access_token: str,
+    thread_id: str,
+    recipient_email: str,
+    subject: str,
+    body: str,
+    refresh_token: Optional[str] = None,
+    token_expiry: Optional[datetime] = None,
+    on_token_refresh: Optional[TokenRefreshCallback] = None,
+) -> str:
+    """Forward a message through Gmail and return the created message ID."""
+    recipient = parseaddr(recipient_email)[1]
+    if not recipient or "@" not in recipient:
+        raise ValueError("The forwarding recipient address is invalid")
+    if not body.strip():
+        raise ValueError("Forward body cannot be empty")
+
+    service, active_token = get_gmail_service_from_token(
+        access_token, refresh_token, token_expiry, on_token_refresh
+    )
+    message = EmailMessage()
+    message["To"] = recipient
+    clean_subject = re.sub(r"^(re:\s*|fwd:\s*)+", "", subject.strip(), flags=re.IGNORECASE)
+    message["Subject"] = f"Fwd: {clean_subject}"
+    message.set_content(body)
+
+    raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+    try:
+        sent = (
+            service.users()
+            .messages()
+            .send(userId="me", body={"raw": raw, "threadId": thread_id})
+            .execute()
+        )
+    except HttpError as exc:
+        _invalidate_profile_cache_after_google_error(
+            exc, access_token, active_token
+        )
+        raise
+    return sent["id"]

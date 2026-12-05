@@ -52,6 +52,37 @@ class EmailSendRequest(BaseModel):
   email_id: str
   body: str
   priority: Optional[Literal["URGENT", "MED", "LOW"]] = None
+  action_type: Optional[Literal["reply", "forward"]] = "reply"
+  recipient_email: Optional[str] = None
+
+
+class EmailReplyResponse(BaseModel):
+  id: str
+  email_id: str
+  thread_id: Optional[str] = None
+  reply_id: str
+  body: str
+  recipient_email: str
+  subject: Optional[str] = None
+  status: str
+  sent_at: datetime
+  created_at: datetime
+
+
+class EmailDetailResponse(BaseModel):
+  id: str
+  thread_id: Optional[str] = None
+  sender: str
+  subject: str
+  preview: str
+  body: str
+  body_html: str
+  received_at: Optional[datetime] = None
+  category: Optional[str] = None
+  priority: Optional[str] = None
+  is_archived: bool = False
+  is_read: bool = False
+  replies: List[EmailReplyResponse] = []
 
 
 class CalendarSingleEventRequest(BaseModel):

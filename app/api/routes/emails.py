@@ -6,6 +6,7 @@ import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr
 from threading import Lock
 from time import perf_counter
 from typing import Callable, Optional
@@ -55,7 +56,7 @@ from app.core.queues import (
     has_active_job,
 )
 from app.db.database import SessionLocal, get_db
-from app.db.models import Email, EmailAgentStateModel, UserAccount
+from app.db.models import Email, EmailAgentStateModel, EmailReply, UserAccount
 from app.jobs.ai import tag_recent_untagged_emails_job
 from app.jobs.gmail import (
     run_demo_lifetime_gmail_sync_job,
@@ -80,6 +81,7 @@ from app.services.gmail import (
     fetch_single_email,
     get_gmail_service_with_token_state,
     list_message_ids,
+    send_email_forward,
     send_email_reply,
     start_gmail_watch,
     update_gmail_message_read_status,
@@ -3004,6 +3006,24 @@ def get_email_body(
         "email_id": email.id,
         "body": email.body or "",
         "body_html": email.body_html or "",
+        "replies": [
+            {
+                "id": str(reply.id),
+                "email_id": reply.email_id,
+                "thread_id": reply.thread_id,
+                "reply_id": reply.reply_id,
+                "body": reply.body,
+                "recipient_email": reply.recipient_email,
+                "subject": reply.subject,
+                "status": reply.status,
+                "sent_at": reply.sent_at.isoformat() if reply.sent_at else None,
+                "created_at": reply.created_at.isoformat() if reply.created_at else None,
+            }
+            for reply in db.query(EmailReply)
+            .filter(EmailReply.email_id == email.id)
+            .order_by(EmailReply.sent_at.asc())
+            .all()
+        ],
     }
     serialization_started = perf_counter()
     response = JSONResponse(content=response_data)
@@ -3085,6 +3105,24 @@ def get_email(
             else bool(email.is_archived)
         ),
         "is_read": bool(email.is_read),
+        "replies": [
+            {
+                "id": str(reply.id),
+                "email_id": reply.email_id,
+                "thread_id": reply.thread_id,
+                "reply_id": reply.reply_id,
+                "body": reply.body,
+                "recipient_email": reply.recipient_email,
+                "subject": reply.subject,
+                "status": reply.status,
+                "sent_at": reply.sent_at.isoformat() if reply.sent_at else None,
+                "created_at": reply.created_at.isoformat() if reply.created_at else None,
+            }
+            for reply in db.query(EmailReply)
+            .filter(EmailReply.email_id == email.id)
+            .order_by(EmailReply.sent_at.asc())
+            .all()
+        ],
     }
 
 
@@ -3286,27 +3324,92 @@ def send_reply(
     token_expiry = user.token_expiry
     db.close()
     try:
-        sent_id = send_email_reply(
-            access_token=token,
-            email_id=email_id,
-            thread_id=thread_id,
-            sender=sender,
-            subject=subject,
-            body=req.body,
-            priority=req.priority,
-            refresh_token=refresh_token,
-            token_expiry=token_expiry,
-            on_token_refresh=lambda refreshed_access, expiry, refreshed_refresh: (
-                _persist_gmail_token_state(
-                    user.id,
-                    refreshed_access,
-                    expiry,
-                    refreshed_refresh,
-                    expected_access_token=token,
-                )
-            ),
-        )
-        return {"status": "sent", "message_id": sent_id}
+        action_type = req.action_type or "reply"
+        if action_type == "forward":
+            if not req.recipient_email or "@" not in req.recipient_email:
+                raise ValueError("The forwarding recipient address is invalid")
+            sent_id = send_email_forward(
+                access_token=token,
+                thread_id=thread_id,
+                recipient_email=req.recipient_email,
+                subject=subject,
+                body=req.body,
+                refresh_token=refresh_token,
+                token_expiry=token_expiry,
+                on_token_refresh=lambda refreshed_access, expiry, refreshed_refresh: (
+                    _persist_gmail_token_state(
+                        user.id,
+                        refreshed_access,
+                        expiry,
+                        refreshed_refresh,
+                        expected_access_token=token,
+                    )
+                ),
+            )
+            recipient_email = req.recipient_email.strip()
+            persisted_status = "forwarded"
+            persisted_subject = f"Fwd: {subject}"
+        else:
+            sent_id = send_email_reply(
+                access_token=token,
+                email_id=email_id,
+                thread_id=thread_id,
+                sender=sender,
+                subject=subject,
+                body=req.body,
+                priority=req.priority,
+                refresh_token=refresh_token,
+                token_expiry=token_expiry,
+                on_token_refresh=lambda refreshed_access, expiry, refreshed_refresh: (
+                    _persist_gmail_token_state(
+                        user.id,
+                        refreshed_access,
+                        expiry,
+                        refreshed_refresh,
+                        expected_access_token=token,
+                    )
+                ),
+            )
+            recipient_email = parseaddr(sender)[1] or sender
+            persisted_status = "sent"
+            persisted_subject = f"Re: {subject}"
+
+        persistence_db = SessionLocal()
+        try:
+            reply = EmailReply(
+                email_id=email_id,
+                thread_id=thread_id,
+                reply_id=sent_id,
+                body=req.body,
+                recipient_email=recipient_email,
+                subject=persisted_subject,
+                status=persisted_status,
+                sent_at=datetime.now(timezone.utc),
+                created_at=datetime.now(timezone.utc),
+            )
+            persistence_db.add(reply)
+            persistence_db.commit()
+            persistence_db.refresh(reply)
+            reply_response = {
+                "id": str(reply.id),
+                "email_id": reply.email_id,
+                "thread_id": reply.thread_id,
+                "reply_id": reply.reply_id,
+                "body": reply.body,
+                "recipient_email": reply.recipient_email,
+                "subject": reply.subject,
+                "status": reply.status,
+                "sent_at": reply.sent_at.isoformat(),
+                "created_at": reply.created_at.isoformat(),
+            }
+        finally:
+            persistence_db.close()
+
+        return {
+            "status": persisted_status,
+            "message_id": sent_id,
+            "reply": reply_response,
+        }
     # except ValueError as e:
     #     raise HTTPException(status_code=422, detail=str(e))
     # except Exception as e:

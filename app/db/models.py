@@ -69,6 +69,12 @@ class Email(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+    replies = relationship(
+        "EmailReply",
+        back_populates="email",
+        cascade="all, delete-orphan",
+        order_by="EmailReply.sent_at.asc()",
+    )
 
 
 class EmailAgentStateModel(Base):
@@ -100,3 +106,20 @@ class CalendarDraft(Base):
     google_event_id = Column(String(128), nullable=True)
 
     email = relationship("Email", back_populates="calendar_draft")
+
+
+class EmailReply(Base):
+    __tablename__ = "email_replies"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    email_id = Column(String, ForeignKey("emails.id", ondelete="CASCADE"), nullable=False, index=True)
+    thread_id = Column(String, nullable=True)
+    reply_id = Column(String, unique=True, nullable=False)
+    body = Column(Text, nullable=False)
+    recipient_email = Column(String, nullable=False)
+    subject = Column(String, nullable=True)
+    status = Column(String, nullable=False, default="sent", server_default="sent")
+    sent_at = Column(DateTime(timezone=True), nullable=False, default=func.now(), server_default=func.now())
+    created_at = Column(DateTime(timezone=True), nullable=False, default=func.now(), server_default=func.now())
+
+    email = relationship("Email", back_populates="replies")
